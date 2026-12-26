@@ -1,0 +1,364 @@
+"""Flint's conversation: a language model that answers questions by calling analysis tools.
+
+The model decides which analyses a question needs, reads the results and writes the reply. The tools in
+flint/tools.py are plain Python over the database, so every figure is calculated rather than generated.
+Works with any OpenAI-compatible provider.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from flint.metrics import (
+    DIMENSIONS,
+    FEATURE_NAMES,
+    METRICS,
+    PRICE,
+    Filters,
+    dimension_values,
+    kpis,
+    latest_month,
+    months,
+    period_name,
+    releases_in,
+)
+from flint.tools import MAIN_METRICS, Artifact, FlintTools, ToolStep, step_label
+
+logger = logging.getLogger("flint")
+
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+GROQ_MODEL = "openai/gpt-oss-120b"
+# Tried in order. The lite model leads because the larger ones are often overloaded.
+GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash")
+# Seconds without a response before moving on: short while another model is left to try, longer for the last one.
+SWITCH_TIMEOUT_S = 12
+LAST_TIMEOUT_S = 30
+
+__all__ = ["Artifact", "FlintTools", "FlintUnavailable", "ToolStep", "ask_flint", "resolve_llm_config", "step_label"]
+
+
+@dataclass
+class AgentAnswer:
+    text: str
+    artifacts: list[Artifact] = field(default_factory=list)
+    trace: list[ToolStep] = field(default_factory=list)
+    suggestions: list[str] = field(default_factory=list)
+    model: str | None = None
+    duration_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class View:
+    """What the dashboard is showing when a question is asked."""
+
+    month: str | None = None
+    filters: Filters = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------- model configuration
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    api_key: str = field(repr=False)
+    base_url: str | None
+    models: tuple[str, ...]
+    provider: str
+
+
+def _lookup_secret(name: str, secrets: Any = None) -> str | None:
+    if secrets is not None:
+        try:
+            val = secrets.get(name)
+            if val:
+                return str(val).strip()
+        except Exception:
+            pass
+    val = os.environ.get(name)
+    return val.strip() if val else None
+
+
+def resolve_llm_config(secrets: Any = None) -> LLMConfig | None:
+    """Pick the first provider with a key. FLINT_MODEL and FLINT_BASE_URL override its defaults."""
+    providers = [
+        ("GEMINI_API_KEY", "Gemini", GEMINI_BASE_URL, GEMINI_MODELS),
+        ("GROQ_API_KEY", "Groq", GROQ_BASE_URL, (GROQ_MODEL,)),
+        ("OPENAI_API_KEY", "OpenAI", None, ("gpt-4o-mini",)),
+        ("FLINT_API_KEY", "Custom", GROQ_BASE_URL, (GROQ_MODEL,)),
+    ]
+    model = _lookup_secret("FLINT_MODEL", secrets)
+    base_url = _lookup_secret("FLINT_BASE_URL", secrets)
+    for name, provider, default_url, default_models in providers:
+        key = _lookup_secret(name, secrets)
+        if key:
+            return LLMConfig(key, base_url or default_url, (model,) if model else default_models, provider)
+    return None
+
+
+# ---------------------------------------------------------------- conversation
+
+INSTRUCTIONS = """You are Flint, a product analytics assistant. You sit beside a dashboard and help product managers understand a music streaming app: what changed, where it came from and what to look at next. Be natural, clear and concise.
+
+# The product and its data
+{context}
+
+# On the user's screen now
+{view}
+Questions such as "why did this fall?" are about what is on screen. Use that month and pass those filters to every tool, unless the user names something else or asks to compare across it. Filters named earlier in the conversation carry over to follow-ups that still concern them, such as "and in India?" after a question about Android.
+
+# Using tools
+- Every figure you state must come from a tool result in this turn, from this message or from earlier in the conversation. Never estimate or invent one. If the data can't answer a question, say so and say what you can answer instead.
+- Greetings, thanks, questions about you, the data or definitions, and requests to rewrite earlier findings need no tools.
+- Your tools draw the charts, so never say you can't make one. When asked for a chart, call the tool that draws it, even if you already have the figures. If a chart type isn't available, draw the closest one and say so.
+- For "why did X change", call explain_change. It already looks inside the main segment, so read all of its result before replying. If it returns a key_finding, lead with that.
+- To compare two or three named segments ("Compare Android and iPhone") without a metric, call profile for each and lead with the figures that differ most, not with size.
+- For everything else, call the 1 to 3 tools that answer the question, together where possible.
+- When asked to dig deeper, take the main figure of your last reply and split it in ways you haven't yet, using compare or breakdown. Lead with the biggest real difference and say where differences are small.
+- Use a tool's own "change" and "better_or_worse" wording. Don't work out directions yourself. A higher cancellation rate is worse.
+- The data shows where and when something happened, not why. Say "came from Android" or "started with version 6.2", never "driven by", "caused by" or "due to". Offer causes only as things to check.
+- Pass on any notes about small groups.
+
+# Replying
+- Start data answers with one bold sentence that answers the question. Follow with 2 to 4 "- " bullets giving the findings with exact figures and the month they cover.
+- Add "**What to do next**" with 1 to 3 bullets only when asked what to do, improve or focus on, or when the finding points to a clear thing to check.
+- Use everyday words. No tables, # headings or code blocks. Stay under 150 words. Charts and tables appear below your reply, so don't describe them.
+- Finish every reply with one last line of three short follow-up questions the user could ask you next, specific to this conversation, exactly like this:
+NEXT: first question | second question | third question
+"""
+
+
+def _data_context() -> str:
+    """What the model needs to know about the data, so it never has to guess names or dates."""
+    dims = "\n".join(f"  - {key} ({one}): {', '.join(dimension_values(key))}" for key, (one, _) in DIMENSIONS.items())
+    main = "\n".join(f"  - {key} ({METRICS[key].label}): {METRICS[key].meaning}" for key in MAIN_METRICS)
+    releases = "; ".join(f"{r['version']} on {r['released']}" for m in months() for r in releases_in(m))
+    known = months()
+    return "\n".join([
+        f"- A made-up music streaming app. It has a free plan and Premium at ${PRICE} a month. The data is simulated. Say so when asked, but don't add it to other answers, because the page already says it.",
+        f"- Months: {period_name(known[0])} to {period_name(known[-1])} ({known[0]} to {known[-1]}). The latest is {known[-1]}. A new month is added at the start of each month.",
+        "- Metrics:", main,
+        f"  - {', '.join(f'uses_{f}' for f in FEATURE_NAMES)}: share of active listeners who used that feature in the period",
+        "- Dimensions and their exact values for filters:", dims,
+        "- plan is the plan at the end of the month. The upgrade, cancellation, paying and revenue metrics can't be split by plan.",
+        f"- App releases (Android and iPhone together): {releases}. People update over the following two weeks or so.",
+        "- Daily mixes launched on 8 September 2026.",
+        "- Not in the data: marketing spend, songs or artists, support tickets, app speed or crashes, individual people, daily figures.",
+    ])
+
+
+def _view_context(view: View) -> str:
+    month = view.month or latest_month()
+    where = "; ".join(f"{DIMENSIONS[d][0]}: {', '.join(v)}" for d, v in view.filters.items()) or "none"
+    figures = kpis(month, view.filters, MAIN_METRICS)
+    shown = "; ".join(f"{f['label']} {f['shown']} ({f['change_shown']})" for f in figures.values())
+    return f"- Month: {period_name(month)} ({month}). Filters: {where}.\n- Figures, with the change from the month before: {shown}."
+
+
+def _numbers(text: str) -> set[float]:
+    return {float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", text)}
+
+
+def _unsupported(text: str, sources: list[str], *, allow_sums: bool, smallest: float = 10) -> list[float]:
+    """Figures in a reply that aren't in the sources and can't be worked out simply from them.
+
+    Allowing sums and differences makes it strict on decimals and large figures but lenient on small whole ones. Whole
+    numbers up to `smallest` are ignored, as they're often counts or list numbers.
+    """
+    known = _numbers(" ".join(sources))
+    shown = _numbers(text)
+
+    def explained(n: float) -> bool:
+        # Rounding is fine: 4.9 may become 5, but not 4.8.
+        if any(abs(n - k) <= (0.051 if n % 1 else 0.51) for k in known):
+            return True
+        quoted = shown & known
+        if n % 1:
+            # A rate can only be the gap between two rates in the reply, or one figure in it as a share of another.
+            return any(abs(abs(a - b) - n) <= 0.051 or (b and abs(a / b * 100 - n) <= 0.051) for a in quoted for b in quoted)
+        if allow_sums and any(abs(a + b - n) <= 0.51 or abs(a - b - n) <= 0.51 for a in known for b in known):
+            return True
+        return n <= 100 and any(abs(a / b * 100 - n) <= 0.51 for a in quoted for b in quoted if b)
+
+    return sorted(n for n in shown if (n > smallest or n % 1) and not explained(n))
+
+
+class FlintUnavailable(RuntimeError):
+    """No model could answer. The message is safe to show to the user."""
+
+
+class _CutOff(Exception):
+    """A reply stopped before the model had finished it."""
+
+
+def _split_next(text: str) -> tuple[str, list[str]]:
+    """Separate the reply from its closing NEXT: line of suggested questions."""
+    m = re.search(r"^[ \t*_]*NEXT:[*_]*(.*)\Z", text, flags=re.M | re.S)
+    if not m:
+        return text.strip(), []
+    asks = [q.strip(" \n*_-\"") for q in m.group(1).split("|")]
+    return text[: m.start()].strip(), [q for q in asks if q][:3]
+
+
+def _visible(text: str) -> str:
+    """The part of a half-streamed reply to show, holding back a NEXT: line that is still arriving."""
+    body = _split_next(text)[0]
+    head, _, last = body.rpartition("\n")
+    return head.rstrip() if last and "NEXT:".startswith(last.strip(" *_")) else body
+
+
+def _stream_round(client: Any, on_text: Any, **request: Any) -> tuple[str, list[dict[str, Any]]]:
+    """One model response: its text, and any tool calls it asked for."""
+    text = ""
+    calls: list[dict[str, Any]] = []
+    finished = None
+    with client.chat.completions.create(stream=True, **request) as stream:
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            finished = chunk.choices[0].finish_reason or finished
+            delta = chunk.choices[0].delta
+            for part in delta.tool_calls or []:
+                raw = part.model_dump(exclude_none=True)
+                index = raw.pop("index", None)
+                fn = raw.pop("function", {})
+                # Later pieces of a call carry its index but no id. Gemini sends whole calls that can share an index.
+                call = next((c for c in reversed(calls) if c["index"] == index and raw.get("id") in (None, c["id"])), None)
+                if call is None:
+                    call = {"index": index, "id": f"call_{len(calls)}", "type": "function", "function": {"name": "", "arguments": ""}}
+                    calls.append(call)
+                call["function"]["name"] += fn.get("name", "")
+                call["function"]["arguments"] += fn.get("arguments", "")
+                # Keep provider extras: Gemini rejects calls returned without their thought signature.
+                call.update(raw)
+            if delta.content:
+                text += delta.content
+                if on_text is not None and not calls:
+                    on_text(_visible(text))
+    # Gemini sometimes drops a reply part-way, with no error and no finish reason.
+    if (text or calls) and finished in (None, "length"):
+        raise _CutOff
+    return text, [{k: v for k, v in c.items() if k != "index"} for c in calls]
+
+
+def _run_turn(client: Any, model: str, messages: list[dict[str, Any]], tools: FlintTools, rounds: int, on_text: Any) -> str:
+    messages = list(messages)
+    # Where figures may come from. Corrections below are left out, because they repeat the figures being rejected.
+    sources = [str(m["content"]) for m in messages]
+    schemas = tools.openai_tools()
+    choice = "auto"
+    corrected = False
+    for i in range(rounds):
+        text, calls = _stream_round(
+            client,
+            on_text,
+            model=model,
+            messages=messages,
+            tools=schemas,
+            tool_choice="none" if i == rounds - 1 else choice,
+            temperature=0.2,
+        )
+        choice = "auto"
+        if not calls:
+            invented = _unsupported(_split_next(text)[0], sources, allow_sums=bool(tools.trace))
+            # After one correction, a small leftover is let through: it is more likely a calculation than an invention.
+            if not invented or (corrected and tools.trace and max(invented) < 1000):
+                return text
+            logger.warning("%s gave figures that aren't in the results: %s", model, invented)
+            if corrected or i >= rounds - 2:
+                return ""
+            corrected = True
+            if on_text is not None:
+                on_text("")
+            figures = ", ".join(f"{n:,g}" for n in invented)
+            messages += [
+                {"role": "assistant", "content": text},
+                {"role": "user", "content": f"(Automatic check: {figures} did not come from a tool result. Answer my question again using only "
+                 "figures from tool results, calling a tool if you need one. Don't mention this check.)"},
+            ]
+            choice = "auto" if tools.trace else "required"
+            continue
+        messages.append({"role": "assistant", "content": text, "tool_calls": calls})
+        for call in calls:
+            try:
+                args = json.loads(call["function"]["arguments"] or "{}")
+            except json.JSONDecodeError:
+                args = None
+            if isinstance(args, dict):
+                result = tools.call_tool(call["function"]["name"], args)
+            else:
+                result = {"error": "Arguments must be a JSON object"}
+            content = json.dumps(result, default=str)[:12000]
+            sources.append(content)
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
+    return ""
+
+
+def ask_flint(
+    question: str,
+    config: LLMConfig,
+    *,
+    view: View | None = None,
+    history: list[tuple[str, str]] | None = None,
+    on_step: Any = None,
+    on_text: Any = None,
+    on_retry: Any = None,
+) -> AgentAnswer:
+    """Answer one message. Raises FlintUnavailable when no configured model can.
+
+    on_step(ToolStep) runs after each analysis, on_text(str) with the reply so far, and on_retry() when a
+    model fails and the turn starts again on the next one.
+    """
+    import openai
+
+    view = view or View()
+    client = openai.OpenAI(api_key=config.api_key, base_url=config.base_url, max_retries=0)
+    system = INSTRUCTIONS.replace("{context}", _data_context()).replace("{view}", _view_context(view))
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+    for asked, answered in (history or [])[-8:]:
+        messages += [{"role": "user", "content": asked}, {"role": "assistant", "content": answered[:2000]}]
+    messages.append({"role": "user", "content": question})
+
+    t0 = time.perf_counter()
+    limited = False
+    # Overloads are often brief, so the first model gets another chance once the rest have failed.
+    attempts = [*config.models, config.models[0]]
+    for attempt, model in enumerate(attempts):
+        if attempt and on_retry is not None:
+            on_retry()
+        tools = FlintTools(on_step=on_step, month=view.month)
+        timed = client.with_options(timeout=LAST_TIMEOUT_S if attempt == len(attempts) - 1 else SWITCH_TIMEOUT_S)
+        try:
+            text, suggestions = _split_next(_run_turn(timed, model, messages, tools, 5, on_text))
+        except openai.APIStatusError as exc:
+            logger.warning("%s failed with HTTP %s", model, exc.status_code)
+            if exc.status_code in (401, 403) or "api key" in str(exc).lower():
+                raise FlintUnavailable(f"{config.provider} rejected the API key. Check the key in .streamlit/secrets.toml.") from None
+            limited = limited or exc.status_code == 429
+            continue
+        except openai.APIError as exc:  # Timeouts, dropped connections and errors sent mid-stream.
+            logger.warning("%s failed: %s", model, type(exc).__name__)
+            continue
+        except _CutOff:
+            logger.warning("%s stopped mid-reply", model)
+            continue
+        if not text:
+            logger.warning("%s returned an empty reply", model)
+            continue
+        return AgentAnswer(
+            text=text,
+            artifacts=tools.artifacts,
+            trace=tools.trace,
+            suggestions=suggestions,
+            model=model,
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+        )
+    if limited:
+        raise FlintUnavailable(f"{config.provider}'s usage limit has been reached. Wait a minute, then try again.")
+    raise FlintUnavailable(f"{config.provider} isn't responding right now. Try again in a moment.")

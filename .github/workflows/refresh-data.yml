@@ -1,0 +1,42 @@
+# Adds last month's data on the 1st of each month. To run it by hand: Actions > Monthly data refresh > Run workflow.
+name: Monthly data refresh
+
+on:
+  schedule:
+    - cron: "0 5 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: refresh-data
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements.txt pytest
+      - name: Add finished months
+        env:
+          # Optional. Without it the headline uses plain wording.
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python scripts/refresh_data.py
+      - name: Check the app still works with the new data
+        run: pytest -q
+      - name: Save to the repository
+        run: |
+          if git diff --quiet -- data/flint.db; then
+            echo "Nothing new to save"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/flint.db
+          git commit -m "Add monthly data"
+          git push

@@ -1,0 +1,7 @@
+# The page styles are designed for a dark background.
+[theme]
+base = "dark"
+primaryColor = "#3478F6"
+backgroundColor = "#060E20"
+secondaryBackgroundColor = "#0F2144"
+textColor = "#F8F0E9"

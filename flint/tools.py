@@ -1,0 +1,554 @@
+"""The analyses Flint's language model can run. Each returns plain figures and records a chart and table."""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import pandas as pd
+import plotly.graph_objects as go
+
+from flint import charts
+from flint.charts import CHART_TYPES
+from flint.metrics import (
+    ADDITIVE,
+    DIMENSIONS,
+    FEATURE_NAMES,
+    METRICS,
+    MIN_CELL,
+    SMALL_SAMPLE,
+    Filters,
+    by_segment,
+    cancel_reasons,
+    change,
+    check,
+    completion_by_version,
+    contributions,
+    dimension_values,
+    drivers,
+    feature_use,
+    kpis,
+    latest_month,
+    measure,
+    months,
+    opportunities,
+    period_name,
+    previous_month,
+    releases_in,
+    retention_curves,
+    select,
+    show,
+    show_change,
+    upgrade_funnel,
+    value_of,
+    verdict,
+)
+
+MAIN_METRICS = ["active", "signups", "conversion", "completion", "upgrades", "retention", "cancellation", "cancellations", "paying", "revenue", "hours", "days"]
+
+
+@dataclass
+class Artifact:
+    title: str
+    call: str
+    table: pd.DataFrame | None = None
+    chart: go.Figure | None = None
+
+
+@dataclass
+class ToolStep:
+    tool: str
+    args: dict[str, Any]
+    duration_ms: int
+    summary: str
+
+
+def _capital(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+def _part(share: float) -> str:
+    """A share of a change in words that make sense when segments moved in opposite directions."""
+    if share > 1.005:
+        return "all of it, partly offset by other segments"
+    return "none, it moved the other way" if share < -0.005 else f"{share:.0%}"
+
+
+def step_label(tool: str, args: dict[str, Any] | None = None) -> str:
+    a = args or {}
+    metric = METRICS[a["metric"]].label if a.get("metric") in METRICS else "the figures"
+    dim = DIMENSIONS[a["dimension"]][0] if a.get("dimension") in DIMENSIONS else "segment"
+    return {
+        "overview": "Checking the headline figures",
+        "trend": f"Tracking {metric} over time",
+        "compare": f"Comparing {metric} by {dim}",
+        "breakdown": f"Splitting {metric} two ways",
+        "explain_change": f"Finding what changed {metric}",
+        "funnel": "Following free listeners to an upgrade",
+        "retention": "Following new listeners week by week",
+        "features": "Measuring feature use",
+        "reasons": "Reading why people cancelled",
+        "priorities": f"Sizing where {metric} could improve",
+        "profile": f"Profiling {a.get('value', 'a segment')}",
+        "infographic": "Designing an infographic",
+    }.get(tool, tool)
+
+
+class FlintTools:
+    """The analyses for one question. Collects the charts, tables and steps they produce."""
+
+    def __init__(self, on_step: Any = None, *, month: str | None = None) -> None:
+        self.default_month = month or latest_month()
+        self.artifacts: list[Artifact] = []
+        self.trace: list[ToolStep] = []
+        self._on_step = on_step
+
+    # ---- Arguments ----
+
+    def _month(self, args: dict[str, Any]) -> str:
+        month = args.get("month") or self.default_month
+        if month not in months():
+            raise ValueError(f"month must be one of {months()}, got {month!r}")
+        return month
+
+    @staticmethod
+    def _metric(args: dict[str, Any], default: str | None = None) -> str:
+        metric = args.get("metric") or default
+        if metric not in METRICS:
+            raise ValueError(f"metric must be one of {list(METRICS)}, got {metric!r}")
+        return metric
+
+    @staticmethod
+    def _dim(value: Any, name: str = "dimension") -> str:
+        if value not in DIMENSIONS:
+            raise ValueError(f"{name} must be one of {list(DIMENSIONS)}, got {value!r}")
+        return value
+
+    def _filters(self, args: dict[str, Any]) -> Filters:
+        raw = args.get("filters") or {}
+        if not isinstance(raw, dict):
+            raise ValueError('filters must be an object like {"device": ["Android"], "country": ["India"]}')
+        out: Filters = {}
+        for dim, values in raw.items():
+            self._dim(dim, "filter key")
+            known = {v.lower(): v for v in dimension_values(dim)}
+            values = [values] if isinstance(values, str) else list(values or [])
+            for v in values:
+                hit = known.get(str(v).lower().replace("-", "–")) or known.get(str(v).lower())
+                if hit is None:
+                    raise ValueError(f"Unknown {dim} {v!r}. Valid values: {list(known.values())}")
+                out.setdefault(dim, []).append(hit)
+        return out
+
+    @staticmethod
+    def _chart(args: dict[str, Any], tool: str) -> str:
+        chart = args.get("chart") or CHART_TYPES[tool][0]
+        if chart not in CHART_TYPES[tool]:
+            raise ValueError(f"chart must be one of {list(CHART_TYPES[tool])}, got {chart!r}")
+        return chart
+
+    @staticmethod
+    def _who(filters: Filters) -> str:
+        return ", ".join(" + ".join(v) for v in filters.values()) or "All listeners"
+
+    def _scope(self, filters: Filters, month: str | None = None) -> dict[str, Any]:
+        out = {"covers": self._who(filters)}
+        if month:
+            before = previous_month(month)
+            out |= {"month": period_name(month), "compared_with": period_name(before) if before else "nothing, this is the first month"}
+        return out
+
+    @staticmethod
+    def _small(named_sizes: list[tuple[str, int]], of: str) -> list[str]:
+        few = [f"{name} ({n})" for name, n in named_sizes if n < SMALL_SAMPLE]
+        return [f"Small groups, so treat as a rough guide. Number of {of}: {', '.join(few)}"] if few else []
+
+    # ---- Running ----
+
+    def _record(self, title: str, table: pd.DataFrame | None, chart: go.Figure | None, filters: Filters | None = None, month: str | None = None) -> None:
+        where = [self._who(filters)] if filters else []
+        title = " · ".join([_capital(title), *where, *([period_name(month)] if month else [])])
+        self.artifacts = [a for a in self.artifacts if a.call != title]
+        self.artifacts.append(Artifact(title=title, call=title, table=table, chart=chart))
+
+    def call_tool(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+        if name not in self.tool_specs():
+            return {"error": f"Unknown tool: {name}"}
+        args = dict(args or {})
+        t0 = time.perf_counter()
+        try:
+            result = getattr(self, name)(args)
+        except Exception as exc:
+            # Returned to the model so it can correct its arguments and retry.
+            return {"error": f"{type(exc).__name__}: {exc}"}
+        step = ToolStep(tool=name, args=args, duration_ms=int((time.perf_counter() - t0) * 1000), summary=str(result.get("summary", ""))[:200])
+        self.trace.append(step)
+        if self._on_step is not None:
+            self._on_step(step)
+        return result
+
+    # ---- Analyses ----
+
+    def overview(self, args: dict[str, Any]) -> dict[str, Any]:
+        month, filters = self._month(args), self._filters(args)
+        if not value_of("active", month, filters)[1]:
+            raise ValueError(f"Nobody matches {self._who(filters)} in {period_name(month)}")
+        figures = kpis(month, filters, MAIN_METRICS)
+        table = pd.DataFrame([{"Metric": _capital(f["label"]), "Now": f["shown"], "Month before": f["previous_shown"], "Change": f["change_shown"]} for f in figures.values()])
+        series = measure(select(filters), "active", ["period"])["value"]
+        self._record("Active listeners by month", table, charts.line("active", series), filters)
+        return {
+            "summary": "; ".join(f"{f['label']} {f['shown']} ({f['change_shown']})" for f in list(figures.values())[:5]),
+            **self._scope(filters, month),
+            "figures": {f["label"]: {"now": f["shown"], "month_before": f["previous_shown"], "change": f["change_shown"], "better_or_worse": f["verdict"]} for f in figures.values()},
+            "app_releases_this_month": releases_in(month),
+            "notes": self._small([("active listeners", figures["active"]["size"])], "people"),
+        }
+
+    def trend(self, args: dict[str, Any]) -> dict[str, Any]:
+        metric, filters, chart = self._metric(args, "active"), self._filters(args), self._chart(args, "trend")
+        grain = args.get("grain") or "month"
+        if grain not in ("month", "week"):
+            raise ValueError("grain must be month or week")
+        split = self._dim(args["split_by"], "split_by") if args.get("split_by") else None
+        check(metric, split, filters=filters)
+        df = select(filters, grain=grain)
+        if grain == "week":
+            # The first and last weeks can be partial, which would look like a drop.
+            weeks = sorted(df["period"].unique())
+            days = pd.to_datetime(select(grain="week")["period"].unique()).sort_values()
+            last = pd.Timestamp(latest_month() + "-01") + pd.offsets.MonthEnd(0)
+            weeks = [w for w in weeks if w != f"{days[0]:%Y-%m-%d}" and pd.Timestamp(w) + pd.Timedelta(days=6) <= last][-26:]
+            df = df[df["period"].isin(weeks)]
+        if df.empty:
+            raise ValueError(f"Nobody matches {self._who(filters)}")
+        label = METRICS[metric].label
+        info = {**self._scope(filters), "metric": label, "means": METRICS[metric].meaning}
+        if split:
+            out = measure(df, metric, ["period", split])
+            top = measure(df, METRICS[metric].bottom and "active" or metric, [split])["value"].sort_values(ascending=False).index[:5]
+            frame = out["value"].unstack()[list(top)]
+            if METRICS[metric].bottom:
+                frame = frame.where(out["size"].unstack()[list(top)] >= MIN_CELL)
+            table = frame.map(lambda v: show(metric, v)).rename_axis(columns=None)
+            table.index = [period_name(k) for k in table.index]
+            self._record(f"{label} by {DIMENSIONS[split][0]}, per {grain}", table.reset_index(names=_capital(grain)), charts.lines(metric, frame, split), filters)
+            return {"summary": f"{_capital(label)} per {grain} for {', '.join(map(str, top))}", **info, "rows": json.loads(table.reset_index(names=grain).to_json(orient="records"))}
+        s = measure(df, metric, ["period"])["value"]
+        seen = s.dropna()
+        deltas = [change(metric, b, a) for a, b in zip(s, s.iloc[1:])]
+        rows = [{grain: period_name(k), "value": show(metric, v), "change": show_change(metric, d)} for k, v, d in zip(s.index, s, [None, *deltas])]
+        table = pd.DataFrame(rows).rename(columns={grain: _capital(grain), "value": _capital(label), "change": "Change"})
+        self._record(f"{label} per {grain}", table, charts.line(metric, s, bars=chart == "bar"), filters)
+        total = change(metric, seen.iloc[-1], seen.iloc[0])
+        return {
+            "summary": f"{_capital(label)}: {show(metric, seen.iloc[0])} in {period_name(seen.index[0])}, {show(metric, seen.iloc[-1])} in {period_name(seen.index[-1])}",
+            **info, "highest": f"{show(metric, seen.max())} in {period_name(seen.idxmax())}", "lowest": f"{show(metric, seen.min())} in {period_name(seen.idxmin())}",
+            "first_to_last": show_change(metric, total), "rows": rows,
+            "app_releases": [r for m in months() for r in releases_in(m)],
+        }
+
+    def compare(self, args: dict[str, Any]) -> dict[str, Any]:
+        month, metric, filters, chart = self._month(args), self._metric(args, "active"), self._filters(args), self._chart(args, "compare")
+        dim = self._dim(args.get("dimension"))
+        seg = by_segment(metric, dim, month, filters)
+        seg = seg[seg["size"] > 0] if METRICS[metric].bottom else seg[seg["value"].fillna(0) > 0]
+        if seg.empty:
+            raise ValueError(f"Nothing to compare for {self._who(filters)} in {period_name(month)}")
+        if args.get("lowest_first"):
+            seg = seg.iloc[::-1].reset_index(drop=True)
+        if args.get("n"):
+            seg = seg.head(max(int(args["n"]), 1))
+        label, m = METRICS[metric].label, METRICS[metric]
+        total = value_of(metric, month, filters)[0]
+        rows = []
+        for r in seg.itertuples():
+            row = {DIMENSIONS[dim][0]: r.segment, "value": show(metric, r.value), "month_before": show(metric, r.value_before), "change": show_change(metric, r.change),
+                   "better_or_worse": verdict(metric, r.change)}
+            row |= {f"number_of_{m.of.replace(' ', '_')}": int(r.size)} if m.bottom else {"share_of_total": f"{r.value / max(total or 0, 1e-9):.0%}"}
+            rows.append(row)
+        table = pd.DataFrame(rows).drop(columns="better_or_worse")
+        table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
+        notes = self._small(list(zip(seg["segment"], seg["size"])), m.of) if m.bottom else []
+        as_pie = chart == "pie" and metric in ADDITIVE
+        if chart == "pie" and not as_pie:
+            notes.append("Drawn as bars, because rates don't add up to a whole")
+        fig = (charts.pie if as_pie else charts.bars)(metric, list(seg["segment"]), list(seg["value"]))
+        self._record(f"{label} by {DIMENSIONS[dim][0]}", table, fig, filters, month)
+        first = seg.iloc[0]
+        return {"summary": f"{'Lowest' if args.get('lowest_first') else 'Highest'}: {first['segment']} at {show(metric, first['value'])}. Overall {show(metric, total)}",
+                **self._scope(filters, month), "metric": label, "means": m.meaning, "overall": show(metric, total), "rows": rows, "notes": notes}
+
+    def breakdown(self, args: dict[str, Any]) -> dict[str, Any]:
+        month, metric, filters, chart = self._month(args), self._metric(args, "active"), self._filters(args), self._chart(args, "breakdown")
+        row, col = self._dim(args.get("row_dimension"), "row_dimension"), self._dim(args.get("column_dimension"), "column_dimension")
+        if row == col:
+            raise ValueError("row_dimension and column_dimension must differ")
+        check(metric, row, col, filters=filters)
+        out = measure(select(filters, month), metric, [row, col])
+        if METRICS[metric].bottom:
+            out = out[out["size"] >= MIN_CELL]
+        if out.empty:
+            raise ValueError("Every combination is too small to show")
+        frame = out["value"].unstack()
+        frame = frame.loc[[v for v in dimension_values(row) if v in frame.index], [v for v in dimension_values(col) if v in frame.columns]]
+        if chart == "stacked" and metric not in ADDITIVE:
+            chart = "grouped"
+        table = frame.map(lambda v: show(metric, v)).rename_axis(columns=None).reset_index(names=_capital(DIMENSIONS[row][0]))
+        label = METRICS[metric].label
+        self._record(f"{label} by {DIMENSIONS[row][0]} and {DIMENSIONS[col][0]}", table, charts.grid(metric, frame, chart, col), filters, month)
+        best, worst = out["value"].idxmax(), out["value"].idxmin()
+        return {
+            "summary": f"Highest: {', '.join(best)} at {show(metric, out['value'].max())}. Lowest: {', '.join(worst)} at {show(metric, out['value'].min())}",
+            **self._scope(filters, month), "metric": label, "overall": show(metric, value_of(metric, month, filters)[0]), "rows": json.loads(table.to_json(orient="records")),
+            "notes": [f"Combinations with fewer than {MIN_CELL} {METRICS[metric].of} are left out"] if METRICS[metric].bottom else [],
+        }
+
+    def explain_change(self, args: dict[str, Any]) -> dict[str, Any]:
+        month, metric, filters = self._month(args), self._metric(args), self._filters(args)
+        check(metric, filters=filters)
+        before = previous_month(month)
+        now, size = value_of(metric, month, filters)
+        old = value_of(metric, before, filters)[0] if before else None
+        delta = change(metric, now, old)
+        if delta is None:
+            raise ValueError(f"There is no figure for the month before {period_name(month)} to compare with")
+        label = METRICS[metric].label
+        info = {**self._scope(filters, month), "metric": label, "now": show(metric, now), "month_before": show(metric, old),
+                "change": show_change(metric, delta), "better_or_worse": verdict(metric, delta)}
+        found = drivers(metric, month, filters)
+        clear = [d for d in found if d["excess"] > 0.2]
+        chosen = (clear or found)[0]["dimension"] if found else "device"
+        parts = contributions(metric, chosen, month, filters)
+
+        def describe(d: dict[str, Any]) -> dict[str, Any]:
+            return {"by": DIMENSIONS[d["dimension"]][0], "segment": d["segment"], "now": show(metric, d["value"]), "month_before": show(metric, d["previous"]),
+                    "share_of_the_change": _part(d["share"]), "share_expected_from_its_size": f"{d['expected']:.0%}"}
+
+        everyone = [
+            {DIMENSIONS[chosen][0]: r.segment, "now": show(metric, r.value), "month_before": show(metric, r.value_before), "change": show_change(metric, change(metric, r.value, r.value_before)),
+             "share_of_the_change": _part(r.share)}
+            for r in parts.itertuples()
+        ]
+        table = pd.DataFrame(everyone)
+        table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
+        fig = charts.before_after(metric, list(parts["segment"]), list(parts["value_before"]), list(parts["value"]), period_name(before), period_name(month))
+        self._record(f"What changed {label}", table, fig, filters, month)
+
+        result = {
+            "summary": f"{_capital(label)} went from {show(metric, old)} to {show(metric, now)}. " + (
+                f"Mostly {clear[0]['segment']}" if clear else "No single segment stands out"),
+            **info,
+            "stands_out": [describe(d) for d in clear[:3]] or "No segment explains much more of the change than its size would suggest, so it looks spread out",
+            f"every_{DIMENSIONS[chosen][0].replace(' ', '_')}": everyone,
+            "app_releases_this_month": releases_in(month),
+            "notes": ["Segments of different kinds overlap. This shows where the change happened, not why"],
+        }
+        # Look one level further inside the segment that stands out, or inside the filters if none does.
+        inner = {**filters, clear[0]["dimension"]: [clear[0]["segment"]]} if clear else filters
+        name = self._who(inner)
+        if metric in ("conversion", "completion", "upgrades"):
+            result[f"upgrade_steps_for_{name}"] = {
+                "this_month": {s["step"]: f"{s['share_of_previous_step']:.1%} of the step before" for s in upgrade_funnel(month, inner)[1:]},
+                "month_before": {s["step"]: f"{s['share_of_previous_step']:.1%} of the step before" for s in upgrade_funnel(before, inner)[1:]},
+            }
+            now_steps, old_steps = upgrade_funnel(month, inner), upgrade_funnel(before, inner)
+            step = max(range(1, 4), key=lambda i: abs(now_steps[i]["share_of_previous_step"] / max(old_steps[i]["share_of_previous_step"], 1e-9) - 1))
+            result["key_finding"] = (f"For {name}, the step that changed most is {now_steps[step - 1]['step']} to {now_steps[step]['step']}: "
+                                     f"{old_steps[step]['share_of_previous_step']:.1%} carried on in {period_name(before)}, {now_steps[step]['share_of_previous_step']:.1%} in {period_name(month)}")
+            versions = completion_by_version(month, inner)
+            if len(versions) > 1:
+                both = f"{period_name(before)} and {period_name(month)} together"
+                result[f"payment_completion_by_app_version_for_{name}"] = {"covers": both, **{f"version {r.version}": f"{r.value:.1%} of {int(r.size)}" for r in versions.itertuples()}}
+                if step == 3:
+                    result["key_finding"] += ". By app version, payments completed: " + ", ".join(f"{r.version} {r.value:.1%}" for r in versions.itertuples())
+                table = pd.DataFrame({"App version": versions["version"], "Payment completion rate": [show("completion", v) for v in versions["value"]], "People who started payment": versions["size"]})
+                self._record(f"Payments completed by app version, {both}", table, charts.bars("completion", [f"Version {v}" for v in versions["version"]], list(versions["value"])), inner)
+        if metric in ("cancellation", "cancellations") and "tenure" not in inner:
+            why = cancel_reasons(month, inner)
+            result[f"reasons_for_{name}"] = {r.reason: {"this_month": int(r.count), "month_before": int(r.before)} for r in why.itertuples(index=False)}
+        deeper = [d for d in drivers(metric, month, inner) if d["excess"] > 0.3 and d["size"] >= SMALL_SAMPLE] if clear else []
+        if deeper:
+            result[f"inside_{name}"] = [describe(d) for d in deeper[:2]]
+        result["notes"] += self._small([(label, size)], METRICS[metric].of) if METRICS[metric].bottom else []
+        return result
+
+    def funnel(self, args: dict[str, Any]) -> dict[str, Any]:
+        month, filters = self._month(args), self._filters(args)
+        steps = upgrade_funnel(month, filters)
+        if not steps[0]["count"]:
+            raise ValueError(f"No free listeners match {self._who(filters)}")
+        before = previous_month(month)
+        old = upgrade_funnel(before, filters) if before else None
+        rows = []
+        for i, s in enumerate(steps):
+            row = {"step": s["step"], "listeners": s["count"], "carried_on_from_step_before": f"{s['share_of_previous_step']:.1%}" if i else "–", "share_of_start": f"{s['share_of_start']:.1%}"}
+            if old:
+                row["carried_on_month_before"] = f"{old[i]['share_of_previous_step']:.1%}" if i else "–"
+            rows.append(row)
+        table = pd.DataFrame(rows)
+        table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
+        self._record("From free to paid", table, charts.funnel(steps), filters, month)
+        lost = min(range(1, 4), key=lambda i: steps[i]["share_of_previous_step"])
+        result = {
+            "summary": f"{steps[-1]['count']:,} of {steps[0]['count']:,} free listeners upgraded ({steps[-1]['share_of_start']:.1%})",
+            **self._scope(filters, month), "steps": rows,
+            "biggest_loss": f"{steps[lost - 1]['step']} to {steps[lost]['step']}: {steps[lost - 1]['count'] - steps[lost]['count']:,} listeners stopped, {steps[lost]['share_of_previous_step']:.1%} carried on",
+            "notes": self._small([("free listeners", steps[0]["count"])], "people"),
+        }
+        if old:
+            moved = max(range(1, 4), key=lambda i: abs(steps[i]["share_of_previous_step"] / max(old[i]["share_of_previous_step"], 1e-9) - 1))
+            result["biggest_change_from_month_before"] = (f"{steps[moved]['step']}: {steps[moved]['share_of_previous_step']:.1%} carried on, compared with "
+                                                          f"{old[moved]['share_of_previous_step']:.1%}")
+        return result
+
+    def retention(self, args: dict[str, Any]) -> dict[str, Any]:
+        filters = self._filters(args)
+        curves = retention_curves(filters, cohorts=8)
+        if curves.empty:
+            raise ValueError(f"No sign-ups match {self._who(filters)}")
+        weeks = [w for w in (1, 2, 4, 8, 12) if w in curves.columns]
+        rows = [{"signed_up": period_name(m), "people": int(r["size"]), **{f"week_{w}": "not yet" if pd.isna(r[w]) else f"{r[w]:.0%}" for w in weeks}} for m, r in curves.iterrows()]
+        table = pd.DataFrame(rows)
+        table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
+        self._record("Share still listening, by sign-up month", table, charts.retention(curves, height=290), filters)
+        day30 = measure(select(filters), "retention", ["period"])
+        day30 = day30[day30["size"] > 0]["value"]
+        return {
+            "summary": f"30-day retention was {show('retention', day30.iloc[-1])} in {period_name(day30.index[-1])}",
+            **self._scope(filters), "rows": rows, "rows_mean": "share of each month's sign-ups who played something in that week after signing up",
+            "thirty_day_retention": {period_name(k): show("retention", v) for k, v in day30.items()},
+            "thirty_day_retention_means": METRICS["retention"].meaning,
+            "notes": self._small([(r["signed_up"], r["people"]) for r in rows], "people"),
+        }
+
+    def features(self, args: dict[str, Any]) -> dict[str, Any]:
+        month, filters = self._month(args), self._filters(args)
+        use = feature_use(month, filters)
+        active = value_of("active", month, filters)[1]
+        if not active:
+            raise ValueError(f"Nobody matches {self._who(filters)} in {period_name(month)}")
+        rows = [{"feature": r.feature, "listeners_using_it": f"{r.share:.1%}", "free": show("uses_search", r.free), "premium": show("uses_search", r.premium),
+                 "change_from_month_before": show_change("uses_search", r.change)} for r in use.itertuples()]
+        table = pd.DataFrame(rows)
+        table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
+        self._record("Feature use, Free and Premium" if "plan" not in filters else "Feature use", table, charts.features(use, by_plan="plan" not in filters), filters, month)
+        return {"summary": f"Most used: {use.iloc[0]['feature']} ({use.iloc[0]['share']:.0%}). Least used: {use.iloc[-1]['feature']} ({use.iloc[-1]['share']:.0%})",
+                **self._scope(filters, month), "active_listeners": active, "rows": rows,
+                "notes": ["Premium listeners listen more in general, so a feature being popular with them doesn't show that it makes people pay", *self._small([("active listeners", active)], "people")]}
+
+    def reasons(self, args: dict[str, Any]) -> dict[str, Any]:
+        month, filters = self._month(args), self._filters(args)
+        why = cancel_reasons(month, filters)
+        total, before = int(why["count"].sum()), int(why["before"].sum())
+        if not total:
+            raise ValueError(f"Nobody cancelled for {self._who(filters)} in {period_name(month)}")
+        rows = [{"reason": r.reason, "cancellations": int(r.count), "share": f"{r.share:.0%}", "month_before": int(r.before)} for r in why.itertuples(index=False)]
+        table = pd.DataFrame(rows)
+        table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
+        self._record("Why people cancelled", table, charts.bars("cancellations", list(why["reason"]), list(why["count"])), filters, month)
+        return {"summary": f"Top reason: {why.iloc[0]['reason']} ({why.iloc[0]['count']} of {total})", **self._scope(filters, month),
+                "cancellations": total, "cancellations_month_before": before, "rows": rows, "notes": self._small([("cancellations", total)], "people")}
+
+    def priorities(self, args: dict[str, Any]) -> dict[str, Any]:
+        month, metric, filters = self._month(args), self._metric(args, "conversion"), self._filters(args)
+        dims = [self._dim(args["dimension"])] if args.get("dimension") else ["device", "country", "age", "channel"]
+        gained = {"conversion": "extra_upgrades", "retention": "extra_listeners_kept", "cancellation": "fewer_cancellations"}
+        rows = []
+        for dim in dims:
+            if dim in filters:
+                continue
+            seg = opportunities(metric, dim, month, filters)
+            rows += [{"by": DIMENSIONS[dim][0], "segment": r.segment, "rate": show(metric, r.value), "size": int(r.size), gained.get(metric, "gain"): int(r.gain)}
+                     for r in seg.itertuples() if r.gain > 0]
+        if not rows:
+            raise ValueError("No segment is behind the overall rate")
+        key = gained.get(metric, "gain")
+        rows = sorted(rows, key=lambda r: -r[key])[:8]
+        table = pd.DataFrame(rows)
+        table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
+        overall = show(metric, value_of(metric, month, filters)[0])
+        self._record(f"Where to focus: {key.replace('_', ' ')} a month if each segment reached the overall rate", table,
+                     charts.bars("active", [r["segment"] for r in rows], [r[key] for r in rows]), filters, month)
+        return {"summary": f"Biggest opportunity: {rows[0]['segment']}, {rows[0][key]} {key.replace('_', ' ')} at the overall rate of {overall}", **self._scope(filters, month),
+                "metric": METRICS[metric].label, "overall": overall, "rows": rows, "size_means": f"number of {METRICS[metric].of}",
+                "notes": ["Gains assume a segment only reaches today's overall rate. Segments overlap, so don't add them up", *self._small([(r["segment"], r["size"]) for r in rows], METRICS[metric].of)]}
+
+    def profile(self, args: dict[str, Any]) -> dict[str, Any]:
+        month, dim = self._month(args), self._dim(args.get("dimension"))
+        filters = self._filters({"filters": {**(args.get("filters") or {}), dim: [args.get("value")]}})
+        everyone = {k: v for k, v in filters.items() if k != dim}
+        mine, all_ = kpis(month, filters, MAIN_METRICS), kpis(month, everyone, MAIN_METRICS)
+        if not mine["active"]["size"]:
+            raise ValueError(f"Nobody matches {self._who(filters)} in {period_name(month)}")
+        rows = [{"metric": f["label"], "this_segment": f["shown"], "everyone": all_[k]["shown"], "change_from_month_before": f["change_shown"]} for k, f in mine.items()]
+        table = pd.DataFrame(rows)
+        table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
+        use = feature_use(month, filters)
+        self._record("Features used", table, charts.features(use), filters, month)
+        return {"summary": f"{self._who(filters)}: {mine['active']['shown']} active listeners, {mine['active']['value'] / max(all_['active']['value'], 1):.0%} of the total",
+                **self._scope(filters, month), "rows": rows, "features_used": {r.feature: f"{r.share:.0%}" for r in use.itertuples()},
+                "notes": self._small([("active listeners", mine["active"]["size"])], "people")}
+
+    def infographic(self, args: dict[str, Any]) -> dict[str, Any]:
+        month, filters = self._month(args), self._filters(args)
+        if "plan" in filters:
+            raise ValueError("The infographic shows upgrades and cancellations, so it can't be limited to one plan")
+        if "app_version" in filters or "tenure" in filters:
+            raise ValueError("The infographic can be limited by device, country, age or channel only")
+        figures = kpis(month, filters, ["active", "signups", "conversion", "retention", "cancellation", "paying"])
+        if not figures["active"]["size"]:
+            raise ValueError(f"Nobody matches {self._who(filters)} in {period_name(month)}")
+        steps, use, why = upgrade_funnel(month, filters), feature_use(month, filters), cancel_reasons(month, filters)
+        trend = measure(select(filters), "active", ["period"])["value"]
+        trend = trend[trend.index <= month].tail(12)
+        names = {"active": "Active listeners", "signups": "New sign-ups", "conversion": "Free to paid", "retention": "30-day retention", "cancellation": "Cancellation rate", "paying": "Paying listeners"}
+        title = f"{self._who(filters) + ': ' if filters else ''}{period_name(month)} at a glance"
+        fig = charts.infographic(title, [(names[k], f["shown"], _capital(f["change_shown"])) for k, f in figures.items()], trend, steps, use, why[why["count"] > 0])
+        self._record("Infographic", None, fig, filters, month)
+        return {"summary": f"Infographic made: {title}", **self._scope(filters, month),
+                "figures": {f["label"]: {"now": f["shown"], "change": f["change_shown"], "better_or_worse": f["verdict"]} for f in figures.values()},
+                "funnel": {s["step"]: s["count"] for s in steps}, "features": {r.feature: f"{r.share:.0%}" for r in use.itertuples()},
+                "cancellation_reasons": dict(zip(why["reason"], map(int, why["count"]))),
+                "notes": self._small([("active listeners", figures["active"]["size"])], "people")}
+
+    # ---- Descriptions for the model ----
+
+    def tool_specs(self) -> dict[str, tuple[str, dict[str, Any]]]:
+        filters = {"type": "object", "description": 'Optional, e.g. {"device": ["Android"], "country": ["India"]}. Keys are dimensions.',
+                   "additionalProperties": {"type": "array", "items": {"type": "string"}}}
+        month = {"type": "string", "description": f"YYYY-MM. Default {self.default_month}, the month on screen."}
+        metric = {"type": "string", "enum": list(METRICS)}
+        dim = {"type": "string", "enum": list(DIMENSIONS)}
+        chart = {k: {"type": "string", "enum": list(v), "description": f"Default {v[0]}."} for k, v in CHART_TYPES.items()}
+
+        def obj(props: dict[str, Any], *required: str) -> dict[str, Any]:
+            return {"type": "object", "properties": props, "required": list(required)}
+
+        scope = {"month": month, "filters": filters}
+        return {
+            "overview": ("All headline figures for a month against the month before. Use for summaries and 'how are we doing'.", obj(scope)),
+            "trend": ("One metric over all months, or by week for the last six months, optionally split by a dimension.",
+                      obj({"metric": metric, "grain": {"type": "string", "enum": ["month", "week"]}, "split_by": dim, "chart": chart["trend"], "filters": filters}, "metric")),
+            "compare": ("One metric for each value of a dimension in a month, with the month before. Use for rankings, best or worst, shares and pie charts.",
+                        obj({"metric": metric, "dimension": dim, "n": {"type": "integer"}, "lowest_first": {"type": "boolean"}, "chart": chart["compare"], **scope}, "metric", "dimension")),
+            "breakdown": ("One metric split by two dimensions at once.", obj({"metric": metric, "row_dimension": dim, "column_dimension": dim, "chart": chart["breakdown"], **scope}, "metric", "row_dimension", "column_dimension")),
+            "explain_change": ("Why a metric rose or fell from the month before: finds which segments the change came from, then looks inside the main one. Use for every 'why did X change' question.",
+                               obj({"metric": metric, **scope}, "metric")),
+            "funnel": ("Steps from free to paid: active on the free plan, viewed the upgrade page, started payment, upgraded. With the month before.", obj(scope)),
+            "retention": ("Share of each month's sign-ups still listening after 1 to 12 weeks, and 30-day retention by month.", obj({"filters": {**filters, "description": filters["description"] + " Only device, country, age and channel."}})),
+            "features": ("Share of listeners using each feature, for Free and Premium, with the change from the month before.", obj(scope)),
+            "reasons": ("The reasons people gave for cancelling Premium.", obj(scope)),
+            "priorities": ("Where to focus: what each lagging segment would gain by reaching the overall rate. Without a dimension it checks device, country, age and channel.",
+                           obj({"metric": {"type": "string", "enum": ["conversion", "retention", "cancellation"]}, "dimension": dim, **scope}, "metric")),
+            "profile": ("All headline figures for one segment, such as Android or Germany, against everyone. To compare two named segments, call it once for each.", obj({"dimension": dim, "value": {"type": "string"}, **scope}, "dimension", "value")),
+            "infographic": ("A one-page visual summary of a month to save as an image. Use when asked for an infographic, one-pager or visual summary.", obj(scope)),
+        }
+
+    def openai_tools(self) -> list[dict[str, Any]]:
+        return [{"type": "function", "function": {"name": name, "description": text, "parameters": schema}} for name, (text, schema) in self.tool_specs().items()]
+
+
+__all__ = ["Artifact", "FlintTools", "ToolStep", "step_label", "FEATURE_NAMES"]
