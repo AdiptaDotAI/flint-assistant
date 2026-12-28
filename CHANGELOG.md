@@ -6,6 +6,8 @@ What changed for people who use Flint. The newest changes come first.
 
 ### Added
 
+- Daily limits on questions, for each visitor and for everyone together, and a longest question of 4,000 characters
+- A line on the home page that says where questions go
 - Past chats in a sidebar, with rename and delete
 - Edit a question and ask it again
 - Flint can ask you questions first, then tailor its findings

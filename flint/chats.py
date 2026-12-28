@@ -27,6 +27,8 @@ from flint.tools import Artifact, ToolStep
 
 DB_PATH = ROOT / "data" / "chats.db"
 KEPT = 100  # Chats for each visitor. The oldest go first.
+LONGEST = 4000  # Characters in a question.
+DAY_S = 24 * 60 * 60
 STOPPED = "**Stopped.** You ended this answer before it was finished."
 
 logger = logging.getLogger("flint")
@@ -56,13 +58,14 @@ class Chat:
         return [m for m in self.messages if m["role"] == "user"]
 
     def ask(self, question: str) -> None:
+        question = question[:LONGEST]
         self.messages.append({"role": "user", "content": question, "view": self.now()})
         self.title = self.title or question
         self.updated = time.time()
 
     def edit(self, index: int, question: str) -> None:
         """Ask a question again in other words. What came after it was about the old one, so it goes."""
-        old = self.messages[index]
+        old, question = self.messages[index], question[:LONGEST]
         self.title = question if self.title == old["content"] else self.title
         self.messages[index:] = [{**old, "content": question}]
         self.updated = time.time()
@@ -121,6 +124,7 @@ def _db() -> Any:
     db = sqlite3.connect(DB_PATH, timeout=10)
     db.execute("CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, visitor TEXT, title TEXT, view TEXT, messages TEXT, updated REAL)")
     db.execute("CREATE INDEX IF NOT EXISTS chats_by_visitor ON chats (visitor, updated)")
+    db.execute("CREATE TABLE IF NOT EXISTS asked (visitor TEXT, at REAL)")
     return closing(db)
 
 
@@ -160,6 +164,53 @@ def delete(visitor: str, chat_id: str) -> None:
         job.stop(keep=False)
     with _db() as db, db:
         db.execute("DELETE FROM chats WHERE id = ? AND visitor = ?", (chat_id, visitor))
+
+
+# ---------------------------------------------------------------- limits
+# Questions are counted apart from chats, so that deleting a chat doesn't give any back. A visitor who clears their
+# cookies starts again at nought, which is why there is a limit for everyone together as well.
+
+
+@dataclass(frozen=True)
+class Allowance:
+    left: int | None  # Questions this visitor can still ask. None means no limit.
+    message: str = ""  # Why they can't ask one now.
+
+
+def _wait(seconds: float) -> str:
+    hours, minutes = round(seconds / 3600), max(1, round(seconds / 60))
+    return f"in about {hours} hour{'s' if hours != 1 else ''}" if minutes > 59 else f"in about {minutes} minute{'s' if minutes != 1 else ''}"
+
+
+def _count(db: Any, visitor: str, config: LLMConfig) -> Allowance:
+    now, lefts = time.time(), []
+    for limit, where, who, full in (
+        (config.per_visitor, "AND visitor = ?", (visitor,), "You've used all of today's questions ({limit})."),
+        (config.per_day, "", (), "Flint has answered all the questions it can today."),
+    ):
+        if not limit:
+            continue
+        times = [at for (at,) in db.execute(f"SELECT at FROM asked WHERE at > ? {where} ORDER BY at DESC LIMIT ?", (now - DAY_S, *who, limit))]
+        if len(times) == limit:
+            return Allowance(0, f"{full.format(limit=limit)} You can ask again {_wait(times[-1] + DAY_S - now)}.")
+        lefts.append(limit - len(times))
+    return Allowance(min(lefts, default=None))
+
+
+def allowance(visitor: str, config: LLMConfig) -> Allowance:
+    with _db() as db:
+        return _count(db, visitor, config)
+
+
+def _spend(visitor: str, config: LLMConfig) -> str:
+    """Count a question, or say why it can't be asked. Done in one go, so that asking twice at once can't pass the limit."""
+    with _db() as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if message := _count(db, visitor, config).message:
+            return message
+        db.execute("DELETE FROM asked WHERE at <= ?", (time.time() - DAY_S,))
+        db.execute("INSERT INTO asked VALUES (?, ?)", (visitor, time.time()))
+    return ""
 
 
 # ---------------------------------------------------------------- answers being worked on
@@ -223,6 +274,9 @@ _jobs: dict[str, Job] = {}
 def start(chat: Chat, config: LLMConfig) -> None:
     save(chat)
     job = _jobs[chat.id] = Job(chat, config)
+    if message := _spend(chat.visitor, config):
+        job._finish({"role": "assistant", "content": f"**I can't answer that yet.** {message}", "failed": True})
+        return
     threading.Thread(target=job.run, daemon=True).start()
 
 

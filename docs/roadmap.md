@@ -12,7 +12,7 @@ Flint should work for any product, not only the demo. This is the plan, in order
 | ⬜ | **Team of analysts** | A growth analyst, a retention analyst and a lead analyst who agree on what matters, and a product manager who suggests what to do |
 | ⬜ | **Second product** | A simulated online shop, to prove that Flint adapts |
 | ⬜ | **Your own data** | Upload a file, describe what it means and ask about it |
-| ⬜ | **Hosted version** | Accounts, a hosted database and limits on use |
+| ⬜ | **Hosted version** | Accounts and a hosted database. Limits on use are already in place |
 
 ## Being considered
 

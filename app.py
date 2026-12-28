@@ -50,7 +50,7 @@ CHART_CFG = {
     "toImageButtonOptions": {"format": "png", "scale": 2, "filename": "flint-chart"},
 }
 LLM_CONFIG = resolve_llm_config(st.secrets)
-CANT_ASK = LLM_CONFIG is None
+FEW_LEFT = 5  # Questions left when Flint starts to mention it.
 KPI_TILES = PROFILE.dashboard["tiles"]
 LIGHT = st.context.theme.type == "light"
 # A table comes with an answer only when the question asks for one: people chat to be spared the numbers.
@@ -344,13 +344,20 @@ def _composer(placeholder: str, job: chats.Job | None = None) -> None:
             with st.container(key="askf_about", horizontal=True, vertical_alignment="center", gap="small"):
                 st.button(f"About {CHAT.now().name}", key="widen", icon=":material/close:", icon_position="right", on_click=_widen, disabled=bool(job),
                           help=f"From your dashboard filters. Click to look at all {PROFILE.people} in the latest month instead")
-        st.chat_input(placeholder, key="askf_input", on_submit=_submit, disabled=CANT_ASK or bool(job))
+        if LLM_CONFIG and ALLOWANCE.left is not None and ALLOWANCE.left <= FEW_LEFT:
+            left = ALLOWANCE.message or f"You can ask {ALLOWANCE.left} more question{'s' if ALLOWANCE.left != 1 else ''} today."
+            st.markdown(f'<div class="flint-left">{html.escape(left)}</div>', unsafe_allow_html=True)
+        st.chat_input(placeholder, key="askf_input", max_chars=chats.LONGEST, on_submit=_submit, disabled=CANT_ASK or bool(job))
         if job:
             st.button("Stop", key="stop", icon=":material/stop:", on_click=job.stop, help="Stop this answer")
 
 
 def _narrowed(view: View) -> bool:
     return bool(view.filters) or view.month not in (None, latest_month())
+
+
+def _provider() -> str:
+    return "an outside AI service" if LLM_CONFIG.provider == "Custom" else f"{LLM_CONFIG.provider}, an outside AI service"
 
 
 def _no_key() -> None:
@@ -419,6 +426,8 @@ def _home() -> None:
         with st.container(key="flint_asks", horizontal=True, horizontal_alignment="center", gap="small"):
             for title, icon, question in asks:
                 st.button(question, key=f"card_{title}", icon=icon, on_click=_ask, args=(question,), disabled=CANT_ASK)
+        if LLM_CONFIG:
+            _html(f'<p class="flint-small">Questions go to {_provider()}, so leave out anything confidential.</p>')
     with st.container(key="flint_month_head", horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
         st.html(f'<h2 class="flint-title">What stood out in {name}</h2>')
         st.button(f"Play {name}'s story", key="play", icon=":material/play_arrow:", on_click=_show, args=("story", month))
@@ -459,7 +468,7 @@ def _question(chat: chats.Chat, index: int, m: dict, busy: bool) -> None:
     """Something the user asked, which they can change and ask again."""
     if st.session_state.get("editing") == (chat.id, index) and not busy:
         with st.container(key=f"flint_asked_{index}"), st.form("flint_edit", border=False):
-            st.text_area("Edit your message", m["content"], key="edited", height="content", label_visibility="collapsed")
+            st.text_area("Edit your message", m["content"][:chats.LONGEST], key="edited", max_chars=chats.LONGEST, height="content", label_visibility="collapsed")
             with st.container(key="flint_edit_end", horizontal=True, horizontal_alignment="right", vertical_alignment="center", gap="small"):
                 if index < len(chat.messages) - 2:
                     st.markdown('<div class="flint-hint">This replaces everything after it.</div>', unsafe_allow_html=True)
@@ -637,7 +646,7 @@ def _guide(_: Any) -> None:
 
 **What counts as standing out.** A change has to be clearly bigger than normal month-to-month movement. Quiet months have fewer cards.
 
-**Privacy.** Your questions go to the AI provider{f" ({LLM_CONFIG.provider})" if LLM_CONFIG else ""}, so don't enter anything confidential. Your chats are saved where Flint is running, and only this browser can open them. Rename or delete one with the buttons beside its name.
+**Privacy.** Your questions go to the AI provider{f" ({LLM_CONFIG.provider})" if LLM_CONFIG else ""}, so don't enter anything confidential. Your chats are saved where Flint is running, and only this browser can open them. If Flint is hosted online, they can be lost when it restarts. Rename or delete one with the buttons beside its name.
 """
         )
     with metrics:
@@ -789,6 +798,8 @@ def _get_ready() -> None:
 
 _get_ready()
 VISITOR = _visitor()
+ALLOWANCE = chats.allowance(VISITOR, LLM_CONFIG) if LLM_CONFIG else chats.Allowance(0)
+CANT_ASK = ALLOWANCE.left == 0
 CHAT = _open_chat()
 PAGE = "dashboard" if st.query_params.get("page") == "dashboard" else "chat" if CHAT else "home"
 

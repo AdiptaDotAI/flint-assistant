@@ -54,6 +54,8 @@ Choose a month at the top right, and filter by device, country or sign-up source
 
 Past chats are in the sidebar. Point at one to rename or delete it. Each browser sees only its own chats, and clearing its cookies loses them.
 
+There is a limit to how many questions you can ask in a day. Flint tells you when you have five left.
+
 ## On a phone
 
 <p>

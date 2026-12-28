@@ -42,6 +42,9 @@ GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-f
 # Seconds without a response before moving on: short while another model is left to try, longer for the last one.
 SWITCH_TIMEOUT_S = 12
 LAST_TIMEOUT_S = 30
+# Questions allowed in any 24 hours, because everyone who opens the app shares its key. 0 means no limit.
+PER_VISITOR = 50
+PER_DAY = 500
 
 __all__ = ["Artifact", "FlintTools", "FlintUnavailable", "ToolStep", "View", "ask_flint", "resolve_llm_config", "step_label"]
 
@@ -66,13 +69,15 @@ class LLMConfig:
     base_url: str | None
     models: tuple[str, ...]
     provider: str
+    per_visitor: int = PER_VISITOR
+    per_day: int = PER_DAY
 
 
 def _lookup_secret(name: str, secrets: Any = None) -> str | None:
     if secrets is not None:
         try:
             val = secrets.get(name)
-            if val:
+            if val not in (None, ""):
                 return str(val).strip()
         except Exception:
             pass
@@ -80,8 +85,16 @@ def _lookup_secret(name: str, secrets: Any = None) -> str | None:
     return val.strip() if val else None
 
 
+def _limit(name: str, default: int, secrets: Any) -> int:
+    val = _lookup_secret(name, secrets)
+    if val is None or val.isdecimal():
+        return int(val or default)
+    logger.warning("%s should be a whole number. Using %s", name, default)
+    return default
+
+
 def resolve_llm_config(secrets: Any = None) -> LLMConfig | None:
-    """Pick the first provider with a key. FLINT_MODEL and FLINT_BASE_URL override its defaults."""
+    """Pick the first provider with a key. FLINT_MODEL and FLINT_BASE_URL override its defaults, and two more settings the limits."""
     providers = [
         ("GEMINI_API_KEY", "Gemini", GEMINI_BASE_URL, GEMINI_MODELS),
         ("GROQ_API_KEY", "Groq", GROQ_BASE_URL, (GROQ_MODEL,)),
@@ -93,7 +106,8 @@ def resolve_llm_config(secrets: Any = None) -> LLMConfig | None:
     for name, provider, default_url, default_models in providers:
         key = _lookup_secret(name, secrets)
         if key:
-            return LLMConfig(key, base_url or default_url, (model,) if model else default_models, provider)
+            return LLMConfig(key, base_url or default_url, (model,) if model else default_models, provider,
+                             _limit("FLINT_QUESTIONS_PER_VISITOR", PER_VISITOR, secrets), _limit("FLINT_QUESTIONS_PER_DAY", PER_DAY, secrets))
     return None
 
 
