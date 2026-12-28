@@ -10,14 +10,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from flint.metrics import DIMENSIONS, Filters, dimension_values, latest_month, months, period_name
+from flint.metrics import DIMENSIONS, PROFILE, SEGMENTS, Filters, dimension_values, latest_month, months, period_name
 
-ALIASES = {
-    "iPhone": ["ios", "iphones", "apple"], "Web": ["browser", "desktop"], "United States": ["usa", "america", "american"], "United Kingdom": ["uk", "britain", "british"],
-    "Germany": ["german", "germans"], "India": ["indian", "indians"], "Brazil": ["brazilian", "brazilians"], "Australia": ["australian", "australians"],
-}
-DIMENSION_WORDS = {"device": "devices?|platforms?|phones?", "country": "countr(?:y|ies)|regions?|markets?", "channel": "sources?|channels?"}
-EVERYONE = r"\b(?:all|every|across) (?:the )?(?:listeners?|users?|people|segments?)\b|\beveryone\b|\bsegments?\b|\bignor\w+ (?:the |my )?filters?\b"
+PEOPLE = "|".join({PROFILE.people, PROFILE.person, "users?", "people", "segments?"})
+EVERYONE = rf"\b(?:all|every|across) (?:the )?(?:{PEOPLE})\b|\beveryone\b|\bsegments?\b|\bignor\w+ (?:the |my )?filters?\b"
 OTHER_MONTHS = r"\b(?:last|previous|prior|next|latest|current|this|other|every|each) (?:months?|quarter|year)\b|\bmonth before\b|\byear\b|\bquarter\b"
 
 
@@ -44,13 +40,12 @@ class Scope:
 
     def _names(self, value: str) -> bool:
         said = self.said.replace("–", "-")
-        words = [value.replace("–", "-"), *ALIASES.get(value, [])]
-        # "US" only counts in capitals, so that "tell us" doesn't.
-        return any(re.search(rf"\b{re.escape(w)}\b", said, re.I) for w in words) or (value == "United States" and bool(re.search(r"\bU\.?S\b", said)))
+        words = [value.replace("–", "-"), *(a for s in SEGMENTS.values() for a in (s.aliases or {}).get(value, []))]
+        return any(re.search(rf"\b{re.escape(w)}\b", said, 0 if w != value and w.isupper() else re.I) for w in words)
 
     def _opens(self, dim: str) -> bool:
         """Whether the user asked to look across a dimension that is filtered."""
-        return bool(re.search(EVERYONE, self.said, re.I) or re.search(rf"\b(?:{DIMENSION_WORDS.get(dim, DIMENSIONS[dim][0])})\b", self.said, re.I))
+        return bool(re.search(EVERYONE, self.said, re.I) or re.search(rf"\b(?:{"|".join(SEGMENTS[dim].words) or DIMENSIONS[dim][0]})\b", self.said, re.I))
 
     def names_month(self, month: str) -> bool:
         name = period_name(month).split()[0]

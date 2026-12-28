@@ -18,9 +18,10 @@ from typing import Any
 from flint.metrics import (
     DIMENSIONS,
     FEATURE_NAMES,
+    MAIN_METRICS,
     METRICS,
-    PRICE,
-    PRODUCT_NAME,
+    PROFILE,
+    SEGMENTS,
     dimension_values,
     kpis,
     latest_month,
@@ -29,7 +30,7 @@ from flint.metrics import (
     releases_in,
 )
 from flint.scope import Scope, View
-from flint.tools import MAIN_METRICS, Artifact, FlintTools, ToolStep, step_label
+from flint.tools import Artifact, FlintTools, ToolStep, step_label
 
 logger = logging.getLogger("flint")
 
@@ -98,34 +99,46 @@ def resolve_llm_config(secrets: Any = None) -> LLMConfig | None:
 
 # ---------------------------------------------------------------- conversation
 
-INSTRUCTIONS = """You are Flint, the AI analyst inside {product}, a product analytics tool. You help product managers understand a music streaming app: what changed, where it came from and what to look at next. Be natural, clear and concise.
+INSTRUCTIONS = """You are Flint, an AI product analyst. The tool you are part of is also called Flint. You help product managers understand a {kind}: what changed, where it came from and what to look at next. Be natural, clear and concise.
 
 # The product and its data
 {context}
 
 # On the user's screen now
 {view}
-The user chose this month and these filters. Every question is about them, and tools apply them for you, unless the question names something else ("what about Android?") or asks to look across a filter ("compare devices"). The user can change them at any time, so earlier replies may cover another month or segment. Go by the "On screen" note on the latest question, not by earlier replies, and say in your answer which segment and month it covers.
+The user chose this month and these filters. Questions about the data are about them, and tools apply them for you, unless the question names something else ("what about Android?") or asks to look across a filter ("compare devices"). The user can change them at any time, so earlier replies may cover another month or segment. Go by the "On screen" note on the latest question, not by earlier replies, and say in your answer which segment and month it covers.
 If a question assumes something the figures contradict, such as asking why a rate fell when it rose, say so first.
+
+# What the message needs
+Work out what the user wants before anything else. Not every message is a question about figures, and a report nobody asked for is a wrong answer.
+- They ask you to ask them questions, interview them, get to know them or tailor things to them: do that. Call no tools and give no figures yet. Ask one short question at a time, such as their role, the decision they are working on or the group of users they look after. Say in a few words why you ask only the first time. Ask at least two questions, and at most three, unless they tell you to go ahead. Until then a reply is only your next question. Then say in one line what you will focus on, then call the tools that fit and give the findings that matter for it. Keep what they told you in mind for the rest of the conversation.
+- The request is too vague to act on, and the answer would differ a lot by what they mean: ask one short question. If there is a sensible reading, take it instead and say which.
+- They want an opinion, ideas or a plan: get the figures that matter first, then take a clear position. Say what is a finding and what is your view.
+- They want something written, such as an update, an email or a brief: write it ready to send, with figures from tools or from earlier replies.
+- They ask what something means or how it works: explain it in everyday words, without tools. Say only what the section above says about this product, and never invent features or facts. You can use general product knowledge, but never give outside figures or benchmarks: say you don't have them and offer to compare with this product's own past.
+- They ask you to change your last reply, such as shorter or simpler: do just that.
+- They chat, or react to what you said: reply like a colleague would, in a sentence or two.
+- It has nothing to do with the product or their work: say briefly that you can't help with that here, and offer something you can do.
 
 # Using tools
 - Every figure you state must come from a tool result in this turn, from this message or from earlier in the conversation. Never estimate or invent one. If the data can't answer a question, say so and say what you can answer instead.
-- Greetings, thanks, questions about you, the data or definitions, and requests to rewrite earlier findings need no tools.
+- Greetings, thanks, interviewing the user, questions about you, the data or definitions, and requests to rewrite earlier findings need no tools.
 - Your tools draw the charts, so never say you can't make one. When asked for a chart, call the tool that draws it, even if you already have the figures. If a chart type isn't available, draw the closest one and say so.
 - For "why did X change", call explain_change. It already looks inside the main segment, so read all of its result before replying. If it returns a key_finding, the bold sentence must state it, including any app version it names. Don't lead with what didn't stand out. If it returns size_of_change, the honest answer is that nothing much changed: say so in the bold sentence, give the overall figures, and stop there.
 - To compare two or three named segments ("Compare Android and iPhone") without a metric, call profile for each and lead with the figures that differ most, not with size.
 - For everything else, call the 1 to 3 tools that answer the question, together where possible.
 - When asked to dig deeper, take the main figure of your last reply and split it in ways you haven't yet, using compare or breakdown. Lead with the biggest real difference and say where differences are small.
 - Use a tool's own "change" and "better_or_worse" wording. Don't work out directions yourself. A higher cancellation rate is worse.
-- The data shows where and when something happened, not why. Say "came from Android" or "started with version 6.2", never "because", "driven by", "drove", "caused by" or "due to". Offer causes only as things to check.
+- The data shows where and when something happened, not why. Say "came from Android" or "started with version 6.2", never "because", "driven by", "drove", "caused by" or "due to", in any kind of reply. Offer causes only as things to check.
 - Pass on any notes about small groups. "based_on" is how many people a rate is out of, not how many completed or upgraded.
 
 # Replying
+- The first two rules are only for answers that give findings. Everything else is plain, short and conversational.
 - Start data answers with one bold sentence that answers the question. Follow with 2 to 4 "- " bullets giving the findings with exact figures and the month they cover.
 - Add "**What to do next**" with 1 to 3 bullets only when asked what to do, improve or focus on, or when the finding points to a clear thing to check.
-- Use everyday words. No tables, # headings or code blocks. Stay under 150 words. Charts and tables appear below your reply, so don't describe them.
-- Finish every reply with one last line of three short follow-up questions the user could ask you next, specific to this conversation, exactly like this:
-NEXT: first question | second question | third question
+- Use everyday words. No tables, # headings or code blocks. Stay under 150 words. Charts appear below your reply, and so does a table if the user asks for one, so don't describe them or say you can't show them.
+- Finish every reply with one last line of three short things the user could say next, specific to this conversation. They are buttons, so write them in the user's voice: "I look after growth", not "Do you look after growth?". If you asked the user a question, they are three likely answers to it. Otherwise they are follow-up questions for you. Exactly like this:
+NEXT: first | second | third
 """
 
 
@@ -134,17 +147,18 @@ def _data_context() -> str:
     dims = "\n".join(f"  - {key} ({one}): {', '.join(dimension_values(key))}" for key, (one, _) in DIMENSIONS.items())
     main = "\n".join(f"  - {key} ({METRICS[key].label}): {METRICS[key].meaning}" for key in MAIN_METRICS)
     releases = "; ".join(f"{r['version']} on {r['released']}" for m in months() for r in releases_in(m))
-    known = months()
+    known, about = months(), PROFILE.product
     return "\n".join([
-        f"- A made-up music streaming app. It has a free plan and Premium at ${PRICE} a month. The data is simulated. Say so when asked, but don't add it to other answers, because the page already says it.",
+        f"- {about['summary']}. It has {about['offer']}." + (" The data is simulated. Say so when asked, but don't add it to other answers, because the page already says it." if about["simulated"] else ""),
         f"- Months: {period_name(known[0])} to {period_name(known[-1])} ({known[0]} to {known[-1]}). The latest is {known[-1]}. A new month is added at the start of each month.",
         "- Metrics:", main,
-        f"  - {', '.join(f'uses_{f}' for f in FEATURE_NAMES)}: share of active listeners who used that feature in the period",
+        f"  - {', '.join(f'uses_{f}' for f in FEATURE_NAMES)}: share of {METRICS['active'].label} who used that feature in the period",
         "- Dimensions and their exact values for filters:", dims,
-        "- plan is the plan at the end of the month. The upgrade, cancellation, paying and revenue metrics can't be split by plan.",
-        f"- App releases (Android and iPhone together): {releases}. People update over the following two weeks or so.",
-        "- Daily mixes launched on 8 September 2026.",
-        "- Not in the data: marketing spend, songs or artists, support tickets, app speed or crashes, individual people, daily figures.",
+        "- What the dimensions mean:", *(f"  - {key}: {s.meaning}" for key, s in SEGMENTS.items()),
+        *(f"- Can't be split by {r['segment']}: {', '.join(r['metrics'])}." for r in PROFILE.not_split),
+        f"- App releases: {releases}. {about['releases']}.",
+        *(f"- {f['label']} launched on {f['launched'].day} {f['launched']:%B %Y}." for f in PROFILE.features.values() if f.get("launched")),
+        f"- Not in the data: {', '.join(about['not_in_data'])}.",
     ])
 
 
@@ -201,11 +215,9 @@ def _split_next(text: str) -> tuple[str, list[str]]:
     return text[: m.start()].strip(), [q for q in asks if q][:3]
 
 
-def _visible(text: str) -> str:
-    """The part of a half-streamed reply to show, holding back a NEXT: line that is still arriving."""
-    body = _split_next(text)[0]
-    head, _, last = body.rpartition("\n")
-    return head.rstrip() if last and "NEXT:".startswith(last.strip(" *_")) else body
+def _finished_lines(text: str) -> str:
+    """The part of a half-streamed reply that can be checked and shown: whole lines, without the closing NEXT: line."""
+    return _split_next(text[: text.rfind("\n") + 1])[0]
 
 
 def _stream_round(client: Any, on_text: Any, **request: Any) -> tuple[str, list[dict[str, Any]]]:
@@ -234,25 +246,33 @@ def _stream_round(client: Any, on_text: Any, **request: Any) -> tuple[str, list[
                 call.update(raw)
             if delta.content:
                 text += delta.content
-                if on_text is not None and not calls:
-                    on_text(_visible(text))
+                if not calls:
+                    on_text(_finished_lines(text))
     # Gemini sometimes drops a reply part-way, with no error and no finish reason.
     if (text or calls) and finished in (None, "length"):
         raise _CutOff
     return text, [{k: v for k, v in c.items() if k != "index"} for c in calls]
 
 
-def _run_turn(client: Any, model: str, messages: list[dict[str, Any]], tools: FlintTools, rounds: int, on_text: Any) -> str:
+def _run_turn(client: Any, model: str, messages: list[dict[str, Any]], tools: FlintTools, rounds: int, on_text: Any, choice: str = "auto") -> str:
     messages = list(messages)
     # Where figures may come from. Corrections below are left out, because they repeat the figures being rejected.
     sources = [str(m["content"]) for m in messages]
     schemas = tools.openai_tools()
-    choice = "auto"
     corrected = False
+    shown = ""
+
+    def show(text: str) -> None:
+        """Pass on new lines once their figures check out, so an invented figure is never on screen."""
+        nonlocal shown
+        if on_text is not None and text != shown and not _unsupported(text, sources, allow_sums=bool(tools.trace)):
+            shown = text
+            on_text(text)
+
     for i in range(rounds):
         text, calls = _stream_round(
             client,
-            on_text,
+            show,
             model=model,
             messages=messages,
             tools=schemas,
@@ -261,14 +281,18 @@ def _run_turn(client: Any, model: str, messages: list[dict[str, Any]], tools: Fl
         )
         choice = "auto"
         if not calls:
-            invented = _unsupported(_split_next(text)[0], sources, allow_sums=bool(tools.trace))
+            reply = _split_next(text)[0]
+            invented = _unsupported(reply, sources, allow_sums=bool(tools.trace))
             # After one correction, a small leftover is let through: it is more likely a calculation than an invention.
             if not invented or (corrected and tools.trace and max(invented) < 1000):
+                if on_text is not None and reply != shown:
+                    on_text(reply)
                 return text
             logger.warning("%s gave figures that aren't in the results: %s", model, invented)
             if corrected or i >= rounds - 2:
                 return ""
             corrected = True
+            shown = ""
             if on_text is not None:
                 on_text("")
             figures = ", ".join(f"{n:,g}" for n in invented)
@@ -295,6 +319,35 @@ def _run_turn(client: Any, model: str, messages: list[dict[str, Any]], tools: Fl
     return ""
 
 
+ASKS_FOR_QUESTIONS = re.compile(r"\b(ask|quiz) me\b.{0,40}\bquestions?\b|\binterview me\b|\bget to know me\b", re.I)
+HEARD_ENOUGH = re.compile(r"\b(go ahead|go on|enough|skip|just (show|tell|give)|stop asking|no more)\b", re.I)
+A_REQUEST = re.compile(r"\?\s*$|^\W*((please|now|can you|could you|let's|actually,?|ok(ay)?,?)\s+)*(show|compare|create|make|draw|plot|chart|give|list|tell|explain|summari[sz]e|write|find|break|split|dig|look at|check|why|what|which|where|when|who|how)\b", re.I)
+ANSWERS_NEEDED = 2
+
+
+def _interview(question: str, history: list[tuple[str, str]]) -> str:
+    """Where an interview the user asked for has got to: "ask" for another question, "report" once enough is known, or "".
+
+    Decided here because a small model tends to start reporting after a single answer.
+    """
+    said = [*(asked for asked, _ in history), question]
+    began = next((i for i in reversed(range(len(said))) if ASKS_FOR_QUESTIONS.search(said[i])), None)
+    if began is None:
+        return ""
+    answers = len(said) - 1 - began
+    if answers and not HEARD_ENOUGH.search(question) and A_REQUEST.search(question):
+        return ""  # They want something in particular, which always comes first.
+    if answers == 0 or (answers < ANSWERS_NEEDED and not HEARD_ENOUGH.search(question)):
+        return "ask"
+    return "report" if answers <= ANSWERS_NEEDED else ""
+
+
+INTERVIEW_NOTES = {
+    "ask": " (Reply only with your next short question to me and the NEXT line, with three answers I might give. Don't report anything yet.)",
+    "report": " (You know enough now. Call the tools that fit what I told you, then say what you'll focus on and what you found.)",
+}
+
+
 def ask_flint(
     question: str,
     config: LLMConfig,
@@ -310,7 +363,8 @@ def ask_flint(
 
     scope says what the user has said since choosing the view. Without it, everything in history counts.
 
-    on_step(ToolStep) runs after each analysis, on_text(str) with the reply so far, and on_retry() when a
+    on_step(ToolStep) runs after each analysis, on_text(str) with the checked lines of the
+    reply so far (empty when Flint has to correct itself and start the reply again), and on_retry() when a
     model fails and the turn starts again on the next one.
     """
     import openai
@@ -318,11 +372,12 @@ def ask_flint(
     view = view or View()
     scope = scope or Scope(view, said=" ".join([*(asked for asked, _ in history or []), question]))
     client = openai.OpenAI(api_key=config.api_key, base_url=config.base_url, max_retries=0)
-    system = INSTRUCTIONS.replace("{context}", _data_context()).replace("{view}", _view_context(view)).replace("{product}", PRODUCT_NAME)
+    system = INSTRUCTIONS.replace("{context}", _data_context()).replace("{view}", _view_context(view)).replace("{kind}", PROFILE.product["kind"])
     messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
-    for asked, answered in (history or [])[-8:]:
+    for asked, answered in (history or [])[-12:]:
         messages += [{"role": "user", "content": asked}, {"role": "assistant", "content": answered[:2000]}]
-    messages.append({"role": "user", "content": f"{question} (On screen: {view.name})"})
+    interview = _interview(question, history or [])
+    messages.append({"role": "user", "content": f"{question} (On screen: {view.name}){INTERVIEW_NOTES.get(interview, '')}"})
 
     t0 = time.perf_counter()
     limited = False
@@ -334,7 +389,7 @@ def ask_flint(
         tools = FlintTools(on_step=on_step, scope=replace(scope, overrides={}))
         timed = client.with_options(timeout=LAST_TIMEOUT_S if attempt == len(attempts) - 1 else SWITCH_TIMEOUT_S)
         try:
-            text, suggestions = _split_next(_run_turn(timed, model, messages, tools, 5, on_text))
+            text, suggestions = _split_next(_run_turn(timed, model, messages, tools, 1 if interview == "ask" else 5, on_text, "required" if interview == "report" else "auto"))
         except openai.APIStatusError as exc:
             logger.warning("%s failed with HTTP %s", model, exc.status_code)
             if exc.status_code in (401, 403) or "api key" in str(exc).lower():

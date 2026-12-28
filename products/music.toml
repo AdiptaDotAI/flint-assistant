@@ -1,0 +1,289 @@
+# Everything the tool needs to know about the music app: what its data means, what to measure and how to talk about it.
+# Change a label or definition here and the dashboard, the charts and Flint all follow. flint/profile.py checks it.
+# Text can use {price} and, in suggested questions, {month}.
+
+[product]
+kind = "music streaming app"
+summary = "A made-up music streaming app"
+offer = "a free plan and Premium at ${price} a month"
+price = 10.99
+simulated = true
+person = "listener"
+people = "listeners"
+does = "played something"            # What someone did to count as active.
+still = "still listening"            # What people who stay are doing.
+releases = "Android and iPhone together. People update over the following two weeks or so"
+not_in_data = ["marketing spend", "songs or artists", "support tickets", "app speed or crashes", "individual people", "daily figures"]
+
+[plans]
+free = "Free"
+paid = "Premium"
+note = "Premium listeners listen more in general, so a feature being popular with them doesn't show that it makes people pay"
+
+# ---------------------------------------------------------------- metrics
+# top and bottom are counted per person and period in flint/metrics.py. A metric with a bottom is top divided by bottom.
+# news_at: the size of change that counts as big news. gain: what lagging segments would add by reaching the overall rate.
+
+[metrics.active]
+label = "active listeners"
+meaning = "people who played something in the period"
+top = "active"
+news_at = 8.0
+
+[metrics.signups]
+label = "new sign-ups"
+meaning = "people who created an account"
+top = "signed_up"
+news_at = 15.0
+
+[metrics.conversion]
+label = "free-to-paid rate"
+short = "Free to paid"
+meaning = "share of active free listeners who upgraded to Premium in the period"
+top = "upgraded"
+bottom = "could_upgrade"
+of = "active free listeners"
+unit = "percent"
+news_at = 0.6
+gain = "extra upgrades"
+
+[metrics.completion]
+label = "payment completion rate"
+meaning = "share of free listeners who started payment and finished it"
+top = "upgraded"
+bottom = "started_payment"
+of = "people who started payment"
+unit = "percent"
+
+[metrics.upgrades]
+label = "upgrades"
+meaning = "free listeners who moved to Premium"
+top = "upgraded"
+
+[metrics.retention]
+label = "30-day retention"
+meaning = "share of new listeners who were active 24 to 30 days after signing up, counted in the period when their day 30 fell"
+top = "retained"
+bottom = "retention_due"
+of = "new listeners"
+unit = "percent"
+news_at = 4.0
+gain = "extra listeners kept"
+
+[metrics.cancellation]
+label = "cancellation rate"
+meaning = "share of everyone who paid in the period who cancelled in it"
+top = "cancelled"
+bottom = "paid"
+of = "paying listeners"
+unit = "percent"
+lower_is_better = true
+news_at = 0.8
+gain = "fewer cancellations"
+
+[metrics.cancellations]
+label = "cancellations"
+meaning = "Premium listeners who cancelled"
+top = "cancelled"
+lower_is_better = true
+
+[metrics.paying]
+label = "paying listeners"
+meaning = "Premium listeners at the end of the period"
+top = "paying"
+
+[metrics.revenue]
+label = "monthly revenue"
+meaning = "paying listeners at the end of the period × ${price} a month"
+top = "revenue"
+unit = "money"
+
+[metrics.hours]
+label = "listening hours per listener"
+meaning = "hours played per active listener in the period"
+top = "hours"
+bottom = "active"
+of = "active listeners"
+unit = "number"
+
+[metrics.days]
+label = "active days per listener"
+meaning = "days with at least one play per active listener in the period"
+top = "days"
+bottom = "active"
+of = "active listeners"
+unit = "number"
+
+# ---------------------------------------------------------------- features
+# Each one is also a metric: the share of active people who used it.
+
+[features]
+search = { label = "Search", meaning = "searched for something to play" }
+playlists = { label = "Playlists", meaning = "made, edited or played a playlist" }
+lyrics = { label = "Lyrics", meaning = "opened the lyrics of a song" }
+podcasts = { label = "Podcasts", meaning = "played a podcast" }
+downloads = { label = "Downloads", meaning = "saved something to play offline" }
+sharing = { label = "Sharing", meaning = "shared a song, playlist or podcast" }
+mixes = { label = "Daily mixes", meaning = "played an automatic daily mix", launched = 2026-09-08 }
+
+# ---------------------------------------------------------------- segments
+# filter: the text shown when a filter covers everyone. Leave it out to keep a segment off the filter bar.
+# fixed: known at sign-up and never changes. drifts: people move through its values, so months don't compare fairly.
+# words: other ways people refer to it. aliases: other names for its values.
+
+[segments.device]
+label = "device"
+plural = "devices"
+meaning = "the device someone signed up on"
+filter = "All devices"
+fixed = true
+words = ["device", "devices", "platform", "platforms", "phone", "phones"]
+aliases = { iPhone = ["ios", "iphones", "apple"], Web = ["browser", "desktop"] }
+
+[segments.country]
+label = "country"
+plural = "countries"
+meaning = "the country someone signed up in"
+filter = "All countries"
+fixed = true
+words = ["country", "countries", "region", "regions", "market", "markets"]
+
+[segments.country.aliases]
+# Names in capitals only count in capitals, so that "tell us" doesn't mean the United States.
+"United States" = ["US", "U.S", "usa", "america", "american"]
+"United Kingdom" = ["uk", "britain", "british"]
+Germany = ["german", "germans"]
+India = ["indian", "indians"]
+Brazil = ["brazilian", "brazilians"]
+Australia = ["australian", "australians"]
+
+[segments.plan]
+label = "plan"
+plural = "plans"
+meaning = "Free or Premium at the end of the period"
+
+[segments.age]
+label = "age group"
+plural = "age groups"
+meaning = "the age range given at sign-up"
+fixed = true
+
+[segments.channel]
+label = "sign-up source"
+plural = "sign-up sources"
+meaning = "how someone found the app"
+filter = "All sign-up sources"
+fixed = true
+words = ["source", "sources", "channel", "channels"]
+
+[segments.app_version]
+label = "app version"
+plural = "app versions"
+meaning = "the version in use when someone viewed the upgrade page, otherwise the last one they used"
+drifts = true
+
+[segments.tenure]
+label = "time since sign-up"
+plural = "times since sign-up"
+meaning = "how long before the period someone signed up"
+drifts = true
+values = ["New", "Up to 6 months", "Over 6 months"]
+
+# Combinations that would mislead, and why.
+[[not_split]]
+segment = "plan"
+metrics = ["conversion", "completion", "upgrades", "cancellation", "cancellations", "paying", "revenue"]
+because = "upgrading or cancelling is what decides the plan"
+
+[[not_split]]
+segment = "app_version"
+metrics = ["conversion"]
+because = "people who update differ from people who don't. Use completion instead"
+
+[[not_split]]
+segment = "app_version"
+metrics = ["paying", "revenue", "cancellation", "cancellations", "retention"]
+because = "it includes people who weren't active and so had no version"
+
+# ---------------------------------------------------------------- the path to paying
+
+[funnel]
+title = "From free to paid"
+of = "free listeners"
+did = "upgraded"
+steps = [
+  { field = "could_upgrade", label = "Active on the free plan" },
+  { field = "viewed_upgrade", label = "Viewed the upgrade page" },
+  { field = "started_payment", label = "Started payment" },
+  { field = "upgraded", label = "Upgraded" },
+]
+
+# ---------------------------------------------------------------- what the page shows first
+
+[dashboard]
+tiles = ["active", "signups", "conversion", "retention", "cancellation"]
+infographic = ["active", "signups", "conversion", "retention", "cancellation", "paying"]
+
+[dashboard.cards]
+growth = { title = "Active listeners by month", ask = "What is behind the growth in active listeners?" }
+funnel = { title = "From free to paid", ask = "Where do free listeners stop before upgrading, and what changed?" }
+curves = { title = "Listeners who stay, by sign-up month", ask = "Are new listeners staying longer than before?" }
+features = { title = "Features used, share of listeners", ask = "Which features do paying listeners use more than free ones?" }
+
+[questions]
+example = "Why did upgrades drop on Android?"
+compare = "Compare Android and iPhone"
+decide = "Where should we focus to get more upgrades?"
+
+[questions.library]
+Understand = ["Summarise {month} for me", "Ask me a few questions, then tailor the insights to me"]
+Explain = ["Where do free listeners stop before upgrading?", "Why do people cancel?"]
+Compare = ["Compare Android and iPhone", "Which countries keep new listeners best?"]
+Decide = ["Where should we focus to get more upgrades?", "Which features do paying listeners use more?"]
+Present = ["Create an infographic for {month}", "Show active listeners by country as a pie chart"]
+
+# ---------------------------------------------------------------- the data
+# Every field in the database, as [label, definition].
+
+[data.users]
+about = "One row for each listener"
+[data.users.fields]
+user_id = ["Listener ID", "a made-up number that identifies one listener"]
+signup_date = ["Sign-up date", "the day the account was created, as YYYYMMDD"]
+country = ["Country", "the country someone signed up in"]
+device = ["Device", "the device someone signed up on: Android, iPhone or Web"]
+age = ["Age group", "the age range given at sign-up"]
+channel = ["Sign-up source", "how someone found the app"]
+
+[data.activity]
+about = "One row for each listener and day they played something"
+[data.activity.fields]
+date = ["Date", "the day of the activity, as YYYYMMDD"]
+user_id = ["Listener ID", "who was active"]
+app_version = ["App version", "the version used that day, or Web"]
+sessions = ["Sessions", "times the app was used that day"]
+songs = ["Songs played", "songs played that day"]
+minutes = ["Minutes played", "minutes of listening that day"]
+search = ["Used search", "1 if used that day, otherwise 0"]
+playlists = ["Used playlists", "1 if used that day, otherwise 0"]
+lyrics = ["Used lyrics", "1 if used that day, otherwise 0"]
+podcasts = ["Used podcasts", "1 if used that day, otherwise 0"]
+downloads = ["Used downloads", "1 if used that day, otherwise 0"]
+sharing = ["Used sharing", "1 if used that day, otherwise 0"]
+mixes = ["Used daily mixes", "1 if used that day, otherwise 0"]
+viewed_upgrade = ["Viewed the upgrade page", "1 if seen that day, otherwise 0"]
+started_payment = ["Started payment", "1 if a payment was started that day, otherwise 0"]
+
+[data.plan_changes]
+about = "One row for each upgrade or cancellation"
+[data.plan_changes.fields]
+date = ["Date", "the day of the change, as YYYYMMDD"]
+user_id = ["Listener ID", "whose plan changed"]
+change = ["Change", "Upgraded or Cancelled"]
+reason = ["Reason", "why someone cancelled. Empty for upgrades"]
+
+[data.releases]
+about = "One row for each app version"
+[data.releases.fields]
+version = ["App version", "the version number, shared by Android and iPhone"]
+released_on = ["Release date", "the day it came out, as YYYYMMDD"]

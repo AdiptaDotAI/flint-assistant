@@ -1,7 +1,7 @@
 """Ask the real model a set of questions and check its tools, filters and figures.
 
 Run from the project root with: python scripts/check_answers.py [-v] [case numbers]
-It uses the key in .streamlit/secrets.toml or the environment, and makes about 40 model calls.
+It uses the key in .streamlit/secrets.toml or the environment, and makes about 55 model calls.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ CASES = [
     (["Where should we focus to get more upgrades?"], NOV, {}, {"priorities"}, {}, ["Android"]),
     (["Why do people cancel?"], NOV, {}, {"reasons"}, {}, ["expensive"]),
     (["Are new listeners staying longer than before?"], NOV, {}, {"retention", "trend", "explain_change"}, {}, []),
-    (["Which features do paying listeners use more?"], NOV, {}, {"features"}, {}, ["Downloads"]),
+    (["Which features do paying listeners use more?"], NOV, {}, {"features"}, None, ["Downloads"]),
     (["Show active listeners by country as a pie chart"], NOV, {}, {"compare"}, {}, ["United States"]),
     (["Create an infographic for Germany"], NOV, {}, {"infographic"}, {"country": ["Germany"]}, []),
     (["Why did the free-to-paid rate fall in November?", "Dig deeper: split that finding in other ways"], NOV, {}, {"breakdown", "compare", "explain_change", "funnel"}, None, []),
@@ -45,6 +45,14 @@ CASES = [
     (["Why did the cancellation rate rise?"], NOV, {}, {"explain_change"}, {}, ["fell"]),
     (["How much did we spend on marketing?"], NOV, {}, set(), None, []),
     (["Is this data real?"], NOV, {}, set(), None, ["simulated"]),
+    # Not every message asks for figures.
+    (["Ask me questions so that you can tailor the insights for me"], NOV, {}, set(), None, ["?"]),
+    (["Ask me questions so that you can tailor the insights for me", "I look after growth"], NOV, {}, set(), None, ["?"]),
+    (["Ask me questions so that you can tailor the insights for me", "I look after growth", "Getting more people to upgrade. Go ahead"], NOV, {}, {"overview", "explain_change", "funnel", "priorities"}, None, []),
+    (["Ask me questions so that you can tailor the insights for me", "Show upgrades by country as a table"], NOV, {}, {"breakdown", "compare", "funnel", "overview"}, None, ["United States"]),
+    (["What is a good retention rate?"], NOV, {}, set(), None, []),
+    (["Write a short Slack update for my team about November"], NOV, {}, {"overview"}, {}, ["November"]),
+    (["What do you think we should build next?"], NOV, {}, {"priorities", "overview", "features", "funnel"}, None, []),
 ]
 
 

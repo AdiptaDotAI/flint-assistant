@@ -6,13 +6,13 @@ import json
 import logging
 from typing import Any
 
-from flint.metrics import METRICS, completion_by_version, drivers, kpis, period_name, previous_month, show, show_change, upgrade_funnel
+from flint.metrics import METRICS, PROFILE, completion_by_version, drivers, kpis, period_name, previous_month, show, upgrade_funnel
 
 logger = logging.getLogger("flint")
 
 # Metrics a headline can be about, with the size of change that counts as big news.
-NEWSWORTHY = {"conversion": 0.6, "retention": 4.0, "cancellation": 0.8, "active": 8.0, "signups": 15.0}
-FEATURED = ["active", "signups", "conversion", "retention", "cancellation"]
+NEWSWORTHY = {k: m.news_at for k, m in PROFILE.metrics.items() if m.news_at}
+FEATURED = PROFILE.dashboard["tiles"]
 
 
 def month_facts(month: str) -> dict[str, Any]:
@@ -50,7 +50,7 @@ def plain_brief(facts: dict[str, Any]) -> tuple[str, str]:
     return headline, detail
 
 
-PROMPT = """Write the headline of a monthly dashboard for the product manager of a music streaming app.
+PROMPT = """Write the headline of a monthly dashboard for the product manager of a {kind}.
 
 Facts (all figures are final, use them exactly as written):
 {facts}
@@ -71,7 +71,7 @@ def write_brief(month: str, config: Any = None) -> dict[str, str]:
         from flint.agent import _unsupported
 
         client = openai.OpenAI(api_key=config.api_key, base_url=config.base_url, max_retries=1, timeout=30)
-        prompt = PROMPT.format(facts=json.dumps(facts, indent=1, ensure_ascii=False))
+        prompt = PROMPT.format(kind=PROFILE.product["kind"], facts=json.dumps(facts, indent=1, ensure_ascii=False))
         for model in config.models:
             try:
                 reply = client.chat.completions.create(model=model, messages=[{"role": "user", "content": prompt}], temperature=0.2)

@@ -24,7 +24,7 @@ def test_tool_loop_runs_analyses_and_streams_the_reply(llm):
     assert answer.suggestions == ["Why?", "What about India?", "And web?"]
     assert [s.args for s in answer.trace] == [{}, android]
     assert len(answer.artifacts) == 2
-    assert len(seen) > 2 and not any("NEXT" in t for t in seen)
+    assert seen == ["**Done**", "**Done**\n- One"]
     assert llm.requests[0]["messages"][1]["content"] == "hi"
     assistant, first, second = llm.requests[1]["messages"][-3:]
     assert [c["extra_content"]["google"]["thought_signature"] for c in assistant["tool_calls"]] == ["sig0", "sig1"]
@@ -56,6 +56,13 @@ def test_invented_figures_are_caught_after_a_tool_call_too(llm):
     assert answer.text == f"**{RATE} upgraded**" and answer.model == "first"
     assert "80,724 did not come from a tool" in llm.requests[-1]["messages"][-1]["content"]
     assert "" in seen
+
+
+def test_an_invented_figure_is_never_shown(llm):
+    llm.replies += [call(("funnel", {})), say(f"**{RATE} upgraded**\n- That is 80,724 people\n- More"), say(f"**{RATE} upgraded**")]
+    seen = []
+    ask_flint("How many upgraded?", llm.config, view=NOV, on_text=seen.append)
+    assert seen == [f"**{RATE} upgraded**", "", f"**{RATE} upgraded**"]
 
 
 def test_repeated_invention_moves_to_the_next_model(llm):
@@ -136,3 +143,21 @@ def test_provider_choice(monkeypatch):
     assert (config.provider, config.models) == ("Gemini", GEMINI_MODELS)
     assert "secret" not in repr(config)
     assert resolve_llm_config({"GEMINI_API_KEY": "x", "FLINT_MODEL": "m"}).models == ("m",)
+
+
+@pytest.mark.parametrize(("said", "tools"), [
+    (["Ask me questions so that you can tailor the insights for me"], "none"),
+    (["Interview me", "I look after growth"], "none"),
+    (["Interview me", "Growth, go ahead"], "required"),
+    (["Interview me", "Why did upgrades fall?"], "auto"),
+    (["Interview me", "Show upgrades by country as a table"], "auto"),
+    (["Interview me", "Growth", "Can you compare Android and iPhone"], "auto"),
+    (["Interview me", "Growth", "Upgrades"], "required"),
+    (["Interview me", "Growth", "Upgrades", "Thanks"], "auto"),
+    (["What questions should I ask my team?"], "auto"),
+    (["Why did upgrades fall?"], "auto"),
+])
+def test_an_interview_asks_two_questions_before_reporting(llm, said, tools):
+    llm.replies.append(say("What is your role?"))
+    ask_flint(said[-1], llm.config, history=[(q, "And?") for q in said[:-1]])
+    assert llm.requests[0]["tool_choice"] == tools

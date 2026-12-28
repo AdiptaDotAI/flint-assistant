@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 import pandas as pd
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 
-from flint.metrics import METRICS, PRODUCT_NAME, dimension_values, short_name, show
-from flint.theme import CARD, FONT, INK, LINE, MAIN, MIST, MUTED, SCALE, SERIES, STEPS
+from flint.metrics import METRICS, PROFILE, dimension_values, short_name, show
+from flint.theme import CARD, FONT, INK, LIGHT, LINE, MAIN, MIST, MUTED, SCALE, SERIES, TIP
 
 CHART_TYPES = {"compare": ("bar", "pie"), "trend": ("line", "bar"), "breakdown": ("heatmap", "grouped", "stacked")}
 LEGEND = dict(orientation="h", x=0, y=1.02, yanchor="bottom", bgcolor="rgba(0,0,0,0)", font=dict(size=12, color=INK))
@@ -18,11 +19,18 @@ LEGEND = dict(orientation="h", x=0, y=1.02, yanchor="bottom", bgcolor="rgba(0,0,
 def _style(fig: go.Figure, height: int = 260, **margin: int) -> go.Figure:
     fig.update_layout(
         paper_bgcolor=CARD, plot_bgcolor=CARD, font=dict(family=FONT, color=INK, size=13), height=height, bargap=0.35, barcornerradius=4,
-        margin=dict(l=8, r=16, t=12, b=8) | margin, hoverlabel=dict(bgcolor="#142A52", bordercolor=LINE, font=dict(family=FONT, color=INK)), legend=LEGEND,
+        margin=dict(l=8, r=16, t=12, b=8) | margin, hoverlabel=dict(bgcolor=TIP, bordercolor=LINE, font=dict(family=FONT, color=INK)), legend=LEGEND,
     )
     for update in (fig.update_xaxes, fig.update_yaxes):
         update(gridcolor=LINE, zeroline=False, automargin=True, fixedrange=True, ticklabelstandoff=5, tickfont=dict(color=MUTED, size=12), title_font=dict(color=MUTED, size=12))
     return fig
+
+
+def themed(fig: go.Figure, light: bool) -> go.Figure:
+    """The same chart in the light or dark colours."""
+    if not light:
+        return fig
+    return go.Figure(json.loads(re.sub(r"#[0-9A-Fa-f]{6}", lambda m: LIGHT.get(m.group(), m.group()), fig.to_json())))
 
 
 def _axis(metric: str) -> dict[str, Any]:
@@ -107,24 +115,6 @@ def before_after(metric: str, names: list[str], old: list[float], new: list[floa
     return fig
 
 
-def funnel(steps: list[dict[str, Any]], *, height: int = 250) -> go.Figure:
-    """Counts as bars, with the share that carried on from the step before."""
-    names = [s["step"] for s in steps]
-    text = [f"{s['count']:,}" + (f"  ·  {s['share_of_previous_step']:.0%} continued" if i else "") for i, s in enumerate(steps)]
-    fig = go.Figure(go.Bar(
-        y=names[::-1], x=[s["count"] for s in steps][::-1], orientation="h", marker_color=STEPS[: len(steps)][::-1], hovertemplate="%{y}: %{x:,}<extra></extra>",
-    ))
-    top = max(steps[0]["count"], 1)
-    for i, (s, label) in enumerate(zip(steps, text)):
-        inside = i == 0
-        fig.add_annotation(x=s["count"], y=s["step"], text=label, showarrow=False, xanchor="right" if inside else "left", xshift=-8 if inside else 6,
-                           font=dict(size=12, color=CARD if inside else INK))
-    _style(fig, height)
-    fig.update_xaxes(visible=False, range=[0, top * 1.02])
-    fig.update_yaxes(tickfont=dict(color=INK, size=12), ticksuffix="  ", showgrid=False)
-    return fig
-
-
 def grid(metric: str, frame: pd.DataFrame, chart: str, column_dim: str) -> go.Figure:
     fig = go.Figure()
     if chart == "heatmap":
@@ -165,10 +155,10 @@ def retention(curves: pd.DataFrame, *, height: int = 250) -> go.Figure:
 
 def features(use: pd.DataFrame, *, by_plan: bool = False, height: int | None = None) -> go.Figure:
     if not by_plan:
-        fig = bars("uses_search", list(use["feature"]), list(use["share"]))
+        fig = bars(f"uses_{use['key'].iloc[0]}", list(use["feature"]), list(use["share"]))
         return fig.update_layout(height=height) if height else fig
     names, fig = list(use["feature"])[::-1], go.Figure()
-    for key, label, color in (("premium", "Premium", SERIES[1]), ("free", "Free", SERIES[0])):
+    for key, label, color in (("paid", PROFILE.plans["paid"], SERIES[1]), ("free", PROFILE.plans["free"], SERIES[0])):
         values = [None if pd.isna(v) else v for v in use[key]][::-1]
         fig.add_bar(y=names, x=values, orientation="h", name=label, marker_color=color, text=["" if v is None else f"{v:.0%}" for v in values],
                     textposition="outside", cliponaxis=False, textfont=dict(size=12, color=INK), hovertemplate="%{y}: %{text}<extra>" + label + "</extra>")
@@ -176,37 +166,4 @@ def features(use: pd.DataFrame, *, by_plan: bool = False, height: int | None = N
     fig.update_layout(barmode="group", bargap=0.3, bargroupgap=0.08, legend=LEGEND | dict(traceorder="reversed"))
     fig.update_xaxes(visible=False)
     fig.update_yaxes(tickfont=dict(color=INK, size=12), ticksuffix="  ", showgrid=False)
-    return fig
-
-
-def infographic(title: str, tiles: list[tuple[str, str, str]], trend: pd.Series, steps: list[dict[str, Any]], use: pd.DataFrame, reasons: pd.DataFrame) -> go.Figure:
-    """One page to save as an image: figures, growth, funnel, features and why people leave."""
-    has_reasons = bool(len(reasons))
-    heads = ["Active listeners", "From free to paid", "Features used (share of listeners)"] + (["Why people cancelled"] if has_reasons else [])
-    fig = make_subplots(rows=len(heads), cols=1, row_heights=[0.25, 0.22, 0.32, 0.21][: len(heads)], vertical_spacing=0.075, subplot_titles=heads)
-    fig.add_bar(x=[short_name(k) for k in trend.index], y=trend, marker_color=MAIN, text=[f"{v / 1000:.1f}k" if v >= 1000 else f"{v:.0f}" for v in trend],
-                textposition="outside", textangle=0, textfont=dict(size=9), constraintext="none", cliponaxis=False, row=1, col=1)
-    fig.add_bar(y=[s["step"] for s in steps][::-1], x=[s["count"] for s in steps][::-1], orientation="h", marker_color=STEPS[::-1], text=[f"{s['count']:,}" for s in steps][::-1],
-                textposition="outside", cliponaxis=False, row=2, col=1)
-    fig.add_bar(y=list(use["feature"])[::-1], x=list(use["share"])[::-1], orientation="h", marker_color=MAIN, text=[f"{v:.0%}" for v in use["share"]][::-1],
-                textposition="outside", cliponaxis=False, row=3, col=1)
-    if has_reasons:
-        fig.add_bar(y=list(reasons["reason"])[::-1], x=list(reasons["count"])[::-1], orientation="h", marker_color=SERIES[1], text=list(reasons["count"])[::-1],
-                    textposition="outside", cliponaxis=False, row=4, col=1)
-    _style(fig, 1080, t=250, b=44, l=16, r=36)
-    fig.update_layout(showlegend=False, title=dict(text=f"<b>{title}</b>", x=0.02, y=0.985, yanchor="top", font=dict(size=19)))
-    fig.update_xaxes(visible=False)
-    fig.update_xaxes(visible=True, showgrid=False, type="category", tickvals=list(range(0, len(trend), 3)), ticktext=[short_name(k) for k in trend.index[::3]], tickangle=0, row=1, col=1)
-    fig.update_yaxes(tickfont=dict(color=INK, size=12), ticksuffix="  ")
-    fig.update_yaxes(visible=False, row=1, col=1)
-    # Room for the labels beside the horizontal bars, while the chart above uses the full width.
-    fig.update_yaxes(automargin=False, showgrid=False)
-    for row in range(2, len(heads) + 1):
-        fig.update_xaxes(domain=[0.52, 0.94], row=row, col=1)
-    fig.update_annotations(font=dict(size=13, color=INK), xanchor="left", x=0)
-    for i, (label, value, note) in enumerate(tiles[:6]):
-        for text, size, color, shift in ((label, 11, MUTED, 0), (f"<b>{value}</b>", 21, INK, -14), (note, 10, MUTED, -42)):
-            fig.add_annotation(text=text, font=dict(size=size, color=color), xref="paper", yref="paper", x=(i % 3) / 3, y=1.25 - 0.115 * (i // 3), yshift=shift,
-                               xanchor="left", yanchor="top", showarrow=False)
-    fig.add_annotation(text=f"{PRODUCT_NAME}. Simulated data for a made-up music app.", xref="paper", yref="paper", x=0, y=-0.05, xanchor="left", showarrow=False, font=dict(size=10, color=MUTED))
     return fig

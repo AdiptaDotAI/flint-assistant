@@ -1,6 +1,6 @@
 """Every figure Flint shows, worked out from data/flint.db.
 
-`periods(grain)` has one row per listener and month (or week). Each metric is a sum over those rows, or one sum
+`periods(grain)` has one row per person and month (or week). Each metric is a sum over those rows, or one sum
 divided by another, so the dashboard and the chat always agree.
 """
 
@@ -8,80 +8,40 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-from flint.simulate import FEATURES
+from flint.profile import Metric, load
 
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "flint.db"
 
-PRODUCT_NAME = "Listener Insights"
-ASSISTANT_NAME = "Flint"  # The AI analyst inside the product.
-PRICE = 10.99  # US dollars a month for Premium.
-SMALL_SAMPLE = 50  # Rates based on fewer listeners than this are flagged.
+PROFILE = load(ROOT / "products" / "music.toml")
+APP_NAME = "Flint"  # This tool and its AI analyst. The product being analysed is described in PROFILE.
+PRICE = PROFILE.product["price"]  # US dollars a month for the paid plan.
+SMALL_SAMPLE = 50  # Rates based on fewer people than this are flagged.
 MIN_CELL = 20  # In cross-tabs they are left out below this.
 
-FEATURE_NAMES = {
-    "search": "Search", "playlists": "Playlists", "lyrics": "Lyrics", "podcasts": "Podcasts",
-    "downloads": "Downloads", "sharing": "Sharing", "mixes": "Daily mixes",
-}
+FEATURE_NAMES = {k: f["label"] for k, f in PROFILE.features.items()}
 
 Filters = dict[str, list[str]]
 
 
-@dataclass(frozen=True)
-class Metric:
-    label: str
-    top: str  # Column that is added up.
-    bottom: str | None = None  # Column to divide by, for rates and averages.
-    unit: str = "count"  # count, percent, money or number
-    of: str = "listeners"  # What the bottom counts.
-    meaning: str = ""
-    lower_is_better: bool = False
-
-
+# The headline metrics, then one for the use of each feature.
+MAIN_METRICS = list(PROFILE.metrics)
 METRICS: dict[str, Metric] = {
-    "active": Metric("active listeners", "active", meaning="people who played something in the period"),
-    "signups": Metric("new sign-ups", "signed_up", meaning="people who created an account"),
-    "conversion": Metric("free-to-paid rate", "upgraded", "could_upgrade", "percent", "active free listeners",
-                         "share of active free listeners who upgraded to Premium in the period"),
-    "upgrades": Metric("upgrades", "upgraded", meaning="free listeners who moved to Premium"),
-    "completion": Metric("payment completion rate", "upgraded", "started_payment", "percent", "people who started payment",
-                         "share of free listeners who started payment and finished it"),
-    "retention": Metric("30-day retention", "retained", "retention_due", "percent", "new listeners",
-                        "share of new listeners who were active 24 to 30 days after signing up, counted in the period when their day 30 fell"),
-    "cancellation": Metric("cancellation rate", "cancelled", "paid", "percent", "paying listeners",
-                           "share of everyone who paid in the period who cancelled in it", lower_is_better=True),
-    "cancellations": Metric("cancellations", "cancelled", meaning="Premium listeners who cancelled", lower_is_better=True),
-    "paying": Metric("paying listeners", "paying", meaning="Premium listeners at the end of the period"),
-    "revenue": Metric("monthly revenue", "revenue", unit="money", meaning=f"paying listeners at the end of the period × ${PRICE} a month"),
-    "hours": Metric("listening hours per listener", "hours", "active", "number", "active listeners", "hours played per active listener in the period"),
-    "days": Metric("active days per listener", "days", "active", "number", "active listeners", "days with at least one play per active listener in the period"),
-    **{f"uses_{f}": Metric(f"listeners using {name.lower()}", f, "active", "percent", "active listeners", f"share of active listeners who used {name.lower()} in the period")
-       for f, name in FEATURE_NAMES.items()},
+    **PROFILE.metrics,
+    **{f"uses_{f}": Metric(f"{PROFILE.people} using {name.lower()}", f, "active", "percent", PROFILE.metrics["active"].label,
+                           f"share of {PROFILE.metrics['active'].label} who used {name.lower()} in the period") for f, name in FEATURE_NAMES.items()},
 }
-
-# Column -> (singular, plural)
-DIMENSIONS: dict[str, tuple[str, str]] = {
-    "device": ("device", "devices"),
-    "country": ("country", "countries"),
-    "plan": ("plan", "plans"),
-    "age": ("age group", "age groups"),
-    "channel": ("sign-up source", "sign-up sources"),
-    "app_version": ("app version", "app versions"),
-    "tenure": ("time since sign-up", "times since sign-up"),
-}
-# Upgrading or cancelling decides the plan, so splitting these by plan says nothing.
-PLAN_DECIDED = {"conversion", "completion", "upgrades", "cancellation", "cancellations", "paying", "revenue"}
+SEGMENTS = PROFILE.segments
+DIMENSIONS: dict[str, tuple[str, str]] = {k: (s.label, s.plural) for k, s in SEGMENTS.items()}
+FIXED = [k for k, s in SEGMENTS.items() if s.fixed]  # Known at sign-up, so they can follow people over time.
 # Counts whose parts add up to a whole.
 ADDITIVE = {k for k, m in METRICS.items() if m.bottom is None}
-
-UPGRADE_STEPS = {"could_upgrade": "Active on the free plan", "viewed_upgrade": "Viewed the upgrade page", "started_payment": "Started payment", "upgraded": "Upgraded"}
 
 
 def _version() -> int:
@@ -128,7 +88,7 @@ def _periods(_: int, grain: str) -> pd.DataFrame:
     grouped = activity.groupby(keys)
     active = grouped.agg(
         days=("date", "size"), sessions=("sessions", "sum"), songs=("songs", "sum"), minutes=("minutes", "sum"),
-        **{f: (f, "max") for f in FEATURES}, viewed_upgrade=("viewed_upgrade", "max"), started_payment=("started_payment", "max"),
+        **{f: (f, "max") for f in FEATURE_NAMES}, viewed_upgrade=("viewed_upgrade", "max"), started_payment=("started_payment", "max"),
     )
     active["app_version"] = ordered.drop_duplicates(keys, keep="last").set_index(keys)["app_version"]
     active["active"] = 1
@@ -169,10 +129,10 @@ def _periods(_: int, grain: str) -> pd.DataFrame:
     out["revenue"] = out["paying"] * PRICE
     # Someone who upgraded was on the free plan until then.
     out["could_upgrade"] = ((out["active"] == 1) & ((out["paid"] == 0) | (out["started_paying"] == 1))).astype(int)
-    out["plan"] = out["paying"].map({1: "Premium", 0: "Free"})
+    out["plan"] = out["paying"].map({1: PROFILE.plans["paid"], 0: PROFILE.plans["free"]})
     starts = out["period"].map({p: pd.Timestamp(p if grain == "week" else p + "-01") for p in all_periods})
     before = (starts - out["joined"]).dt.days
-    out["tenure"] = pd.cut(before, [-10_000, 0, 180, 100_000], labels=["New", "Up to 6 months", "Over 6 months"]).astype(object)
+    out["tenure"] = pd.cut(before, [-10_000, 0, 180, 100_000], labels=list(SEGMENTS["tenure"].values)).astype(object)
     return out.drop(columns=["joined", "started_paying"])
 
 
@@ -208,11 +168,7 @@ def short_name(key: str) -> str:
 
 def dimension_values(dim: str) -> list[str]:
     values = periods()[dim].dropna().unique()
-    if dim == "app_version":
-        return sorted(values)
-    if dim == "tenure":
-        return ["New", "Up to 6 months", "Over 6 months"]
-    return sorted(values)
+    return list(SEGMENTS[dim].values) or sorted(values)
 
 
 # ---------------------------------------------------------------- calculation
@@ -221,12 +177,10 @@ def dimension_values(dim: str) -> list[str]:
 def check(metric: str, *dims: str | None, filters: Filters | None = None) -> None:
     """Refuse combinations that would mislead."""
     used = {d for d in dims if d} | set(filters or {})
-    if metric in PLAN_DECIDED and "plan" in used:
-        raise ValueError(f"{METRICS[metric].label} can't be split or filtered by plan, because upgrading or cancelling is what decides the plan")
-    if metric == "conversion" and "app_version" in used:
-        raise ValueError("Free-to-paid rate by app version is misleading, because people who update differ from people who don't. Use completion instead")
-    if metric in ("paying", "revenue", "cancellation", "cancellations", "retention") and "app_version" in used:
-        raise ValueError(f"{METRICS[metric].label} can't be split by app version, because it includes people who weren't active and so had no version")
+    for rule in PROFILE.not_split:
+        if metric in rule["metrics"] and rule["segment"] in used:
+            label = METRICS[metric].label
+            raise ValueError(f"{label[0].upper()}{label[1:]} can't be split or filtered by {SEGMENTS[rule['segment']].label}, because {rule['because']}")
 
 
 def select(filters: Filters | None = None, month: str | None = None, grain: str = "month") -> pd.DataFrame:
@@ -287,7 +241,7 @@ def verdict(metric: str, delta: float | None) -> str:
 def strength(metric: str, now: float | None, size: int, before: float | None, size_before: int) -> float | None:
     """How far a change is beyond chance, in standard errors. Under 2 is normal month-to-month movement.
 
-    None for running totals such as active listeners, where most people are the same from month to month.
+    None for running totals such as active people, where most people are the same from month to month.
     """
     if now is None or before is None or pd.isna(now) or pd.isna(before):
         return 0.0
@@ -355,7 +309,7 @@ def drivers(metric: str, month: str, filters: Filters | None = None) -> list[dic
     out = []
     for dim in DIMENSIONS:
         # Versions come and go, and people grow older, so neither compares fairly with the month before.
-        if dim in (filters or {}) or dim in ("app_version", "tenure"):
+        if dim in (filters or {}) or SEGMENTS[dim].drifts:
             continue
         try:
             seg = contributions(metric, dim, month, filters)
@@ -376,17 +330,22 @@ def drivers(metric: str, month: str, filters: Filters | None = None) -> list[dic
 def upgrade_funnel(month: str, filters: Filters | None = None) -> list[dict[str, Any]]:
     check("conversion", filters=filters)
     df = select(filters, month)
-    df = df[df["could_upgrade"] == 1]
-    counts = [int(df[c].sum()) for c in UPGRADE_STEPS]
+    steps = {s["field"]: s["label"] for s in PROFILE.funnel["steps"]}
+    df = df[df[next(iter(steps))] == 1]
+    counts = [int(df[c].sum()) for c in steps]
     return [{"step": name, "count": n, "share_of_start": round(n / counts[0], 4) if counts[0] else 0.0,
              "share_of_previous_step": round(n / before, 4) if before else 0.0}
-            for name, n, before in zip(UPGRADE_STEPS.values(), counts, [counts[0], *counts])]
+            for name, n, before in zip(steps.values(), counts, [counts[0], *counts])]
+
+
+def _either(names: list[str]) -> str:
+    return ", ".join(names[:-1]) + f" or {names[-1]}"
 
 
 def retention_curves(filters: Filters | None = None, cohorts: int = 6) -> pd.DataFrame:
     """Share of each sign-up month active in each week after signing up. Only weeks the whole group has reached."""
-    if {"plan", "app_version", "tenure"} & set(filters or {}):
-        raise ValueError("Return rates follow people from sign-up, so they can only be filtered by device, country, age or channel")
+    if set(filters or {}) - set(FIXED):
+        raise ValueError(f"Return rates follow people from sign-up, so they can only be filtered by {_either(FIXED)}")
     t = tables()
     users, activity = t["users"], t["activity"]
     first, last = activity["when"].min(), activity["when"].max()
@@ -410,7 +369,7 @@ def retention_curves(filters: Filters | None = None, cohorts: int = 6) -> pd.Dat
 
 
 def feature_use(month: str, filters: Filters | None = None) -> pd.DataFrame:
-    """Share of active listeners using each feature, overall and by plan, against the month before."""
+    """Share of active people using each feature, overall and by plan, against the month before."""
     df, before = select(filters, month), previous_month(month)
     old = select(filters, before) if before else None
     everyone, rows = select(None, month), []
@@ -421,7 +380,7 @@ def feature_use(month: str, filters: Filters | None = None) -> pd.DataFrame:
         plan = measure(df, metric, ["plan"])["value"]
         now = measure(df, metric).iloc[0]["value"]
         was = measure(old, metric).iloc[0]["value"] if old is not None else None
-        rows.append({"feature": name, "share": now, "free": plan.get("Free"), "premium": plan.get("Premium"), "change": change(metric, now, was)})
+        rows.append({"key": f, "feature": name, "share": now, "free": plan.get(PROFILE.plans["free"]), "paid": plan.get(PROFILE.plans["paid"]), "change": change(metric, now, was)})
     return pd.DataFrame(rows).sort_values("share", ascending=False).reset_index(drop=True)
 
 

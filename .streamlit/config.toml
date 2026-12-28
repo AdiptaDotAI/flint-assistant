@@ -1,7 +1,13 @@
-# The page styles are designed for a dark background.
-[theme]
-base = "dark"
+# Streamlit's own widgets. The page's colours are at the top of flint/styles.py, and the chart colours in flint/theme.py.
+# Without a "base", the first visit follows the computer's light or dark setting.
+[theme.dark]
 primaryColor = "#3478F6"
 backgroundColor = "#060E20"
 secondaryBackgroundColor = "#0F2144"
 textColor = "#F8F0E9"
+
+[theme.light]
+primaryColor = "#2463DB"
+backgroundColor = "#FBF7F3"
+secondaryBackgroundColor = "#EFF3FA"
+textColor = "#0B1B38"

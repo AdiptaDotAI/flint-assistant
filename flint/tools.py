@@ -4,21 +4,23 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import pandas as pd
 import plotly.graph_objects as go
 
-from flint import charts
+from flint import charts, visuals
 from flint.charts import CHART_TYPES
 from flint.scope import Scope, View
 from flint.metrics import (
     ADDITIVE,
     DIMENSIONS,
-    FEATURE_NAMES,
+    FIXED,
+    MAIN_METRICS,
     METRICS,
     MIN_CELL,
+    PROFILE,
     SMALL_SAMPLE,
     Filters,
     by_segment,
@@ -40,6 +42,7 @@ from flint.metrics import (
     releases_in,
     retention_curves,
     select,
+    short_name,
     show,
     show_change,
     strength,
@@ -48,7 +51,10 @@ from flint.metrics import (
     verdict,
 )
 
-MAIN_METRICS = ["active", "signups", "conversion", "completion", "upgrades", "retention", "cancellation", "cancellations", "paying", "revenue", "hours", "days"]
+PEOPLE = PROFILE.people
+FREE, PAID = PROFILE.plans["free"], PROFILE.plans["paid"]
+ACTIVE = METRICS["active"].label
+LAST_STEP = len(PROFILE.funnel["steps"]) - 1
 
 
 @dataclass
@@ -57,6 +63,7 @@ class Artifact:
     call: str
     table: pd.DataFrame | None = None
     chart: go.Figure | None = None
+    visual: str | None = None  # A drawing from visuals.py.
 
 
 @dataclass
@@ -87,9 +94,9 @@ def step_label(tool: str, args: dict[str, Any] | None = None) -> str:
         "trend": f"Tracking {metric} over time",
         "compare": f"Comparing {metric} by {dim}",
         "breakdown": f"Splitting {metric} two ways",
-        "explain_change": f"Finding what changed {metric}",
-        "funnel": "Following free listeners to an upgrade",
-        "retention": "Following new listeners week by week",
+        "explain_change": f"Finding where the change in {metric} came from",
+        "funnel": f"Following {PROFILE.funnel['of']} step by step",
+        "retention": f"Following new {PEOPLE} week by week",
         "features": "Measuring feature use",
         "reasons": "Reading why people cancelled",
         "priorities": f"Sizing where {metric} could improve",
@@ -154,7 +161,7 @@ class FlintTools:
 
     @staticmethod
     def _who(filters: Filters) -> str:
-        return ", ".join(" + ".join(v) for v in filters.values()) or "All listeners"
+        return ", ".join(" + ".join(v) for v in filters.values()) or f"All {PEOPLE}"
 
     def _scope(self, filters: Filters, month: str | None = None) -> dict[str, Any]:
         out = {"covers": self._who(filters)}
@@ -170,11 +177,11 @@ class FlintTools:
 
     # ---- Running ----
 
-    def _record(self, title: str, table: pd.DataFrame | None, chart: go.Figure | None, filters: Filters | None = None, month: str | None = None) -> None:
+    def _record(self, title: str, table: pd.DataFrame | None, chart: go.Figure | None, filters: Filters | None = None, month: str | None = None, visual: str | None = None) -> None:
         where = [self._who(filters)] if filters else []
         title = " · ".join([_capital(title), *where, *([period_name(month)] if month else [])])
         self.artifacts = [a for a in self.artifacts if a.call != title]
-        self.artifacts.append(Artifact(title=title, call=title, table=table, chart=chart))
+        self.artifacts.append(Artifact(title=title, call=title, table=table, chart=chart, visual=visual))
 
     def call_tool(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         if name not in self.tool_specs():
@@ -203,13 +210,13 @@ class FlintTools:
         table = pd.DataFrame([{"Metric": _capital(f["label"]), "Now": f["shown"], "Month before": f["previous_shown"], "Change": f["change_shown"]} for f in figures.values()])
         series = measure(select(filters), "active", ["period"])["value"]
         series = series[series.index <= month]
-        self._record("Active listeners by month", table, charts.line("active", series), filters)
+        self._record(f"{ACTIVE} by month", table, charts.line("active", series), filters)
         return {
             "summary": "; ".join(f"{f['label']} {f['shown']} ({f['change_shown']})" for f in list(figures.values())[:5]),
             **self._scope(filters, month),
             "figures": {f["label"]: {"now": f["shown"], "month_before": f["previous_shown"], "change": f["change_shown"], "better_or_worse": f["verdict"]} for f in figures.values()},
             "app_releases_this_month": releases_in(month),
-            "notes": self._small([("active listeners", figures["active"]["size"])], "people"),
+            "notes": self._small([(ACTIVE, figures["active"]["size"])], "people"),
         }
 
     def trend(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -355,7 +362,10 @@ class FlintTools:
         table = pd.DataFrame(everyone)
         table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
         fig = charts.before_after(metric, list(parts["segment"]), list(parts["value_before"]), list(parts["value"]), period_name(before), period_name(month))
-        self._record(f"What changed {label}", table, fig, filters, month)
+        tone = info["better_or_worse"] if info["better_or_worse"] in ("better", "worse") else "blue"
+        drawing = visuals.shift(old, now, (show(metric, old), show(metric, now)), (short_name(before), short_name(month)), tone, f"{label}, before and after")
+        self._record(f"{label}, before and after", None, None, filters, None, drawing)
+        self._record(f"Where the change in {label} came from", table, fig, filters, month)
 
         result = {
             "summary": f"{_capital(label)} went from {show(metric, old)} to {show(metric, now)}. " + (
@@ -375,22 +385,22 @@ class FlintTools:
                 "month_before": {s["step"]: f"{s['share_of_previous_step']:.1%} of the step before" for s in upgrade_funnel(before, inner)[1:]},
             }
             now_steps, old_steps = upgrade_funnel(month, inner), upgrade_funnel(before, inner)
-            step = max(range(1, 4), key=lambda i: abs(now_steps[i]["share_of_previous_step"] / max(old_steps[i]["share_of_previous_step"], 1e-9) - 1))
+            step = max(range(1, LAST_STEP + 1), key=lambda i: abs(now_steps[i]["share_of_previous_step"] / max(old_steps[i]["share_of_previous_step"], 1e-9) - 1))
             finding = (f"For {name}, the step that changed most is {now_steps[step - 1]['step']} to {now_steps[step]['step']}: "
                        f"{old_steps[step]['share_of_previous_step']:.1%} carried on in {period_name(before)}, {now_steps[step]['share_of_previous_step']:.1%} in {period_name(month)}")
             versions = completion_by_version(month, inner)
             if len(versions) > 1:
                 both = f"{period_name(before)} and {period_name(month)} together"
                 result[f"payment_completion_by_app_version_for_{name}"] = {"covers": both, **{f"version {r.version}": f"{r.value:.1%} of {int(r.size)}" for r in versions.itertuples()}}
-                if step == 3:
+                if step == LAST_STEP:
                     finding += ". By app version, payments completed: " + ", ".join(f"{r.version} {r.value:.1%}" for r in versions.itertuples())
-                table = pd.DataFrame({"App version": versions["version"], "Payment completion rate": [show("completion", v) for v in versions["value"]], "People who started payment": versions["size"]})
+                table = pd.DataFrame({"App version": versions["version"], "Payment completion rate": [show("completion", v) for v in versions["value"]], _capital(METRICS["completion"].of): versions["size"]})
                 self._record(f"Payments completed by app version, {both}", table, charts.bars("completion", [f"Version {v}" for v in versions["version"]], list(versions["value"])), inner)
-                if step == 3 and not clear:
+                if step == LAST_STEP and not clear:
                     # Nothing else stands out, so the versions are the finding and their chart comes first.
                     self.artifacts.insert(len(self.artifacts) - 2, self.artifacts.pop())
             result["key_finding"] = finding
-            if step == 3 and not clear and len(versions) > 1:
+            if step == LAST_STEP and not clear and len(versions) > 1:
                 gap = versions.sort_values("value")
                 result["summary"] = (f"{_capital(label)} went from {show(metric, old)} to {show(metric, now)}. The clearest difference is between app versions: "
                                      f"{gap.iloc[0]['version']} completed {gap.iloc[0]['value']:.1%} of payments, {gap.iloc[-1]['version']} completed {gap.iloc[-1]['value']:.1%}")
@@ -407,27 +417,27 @@ class FlintTools:
         month, filters = self._month(args), self._filters(args)
         steps = upgrade_funnel(month, filters)
         if not steps[0]["count"]:
-            raise ValueError(f"No free listeners match {self._who(filters)}")
+            raise ValueError(f"No {PROFILE.funnel['of']} match {self._who(filters)}")
         before = previous_month(month)
         old = upgrade_funnel(before, filters) if before else None
         rows = []
         for i, s in enumerate(steps):
-            row = {"step": s["step"], "listeners": s["count"], "carried_on_from_step_before": f"{s['share_of_previous_step']:.1%}" if i else "–", "share_of_start": f"{s['share_of_start']:.1%}"}
+            row = {"step": s["step"], PEOPLE: s["count"], "carried_on_from_step_before": f"{s['share_of_previous_step']:.1%}" if i else "–", "share_of_start": f"{s['share_of_start']:.1%}"}
             if old:
                 row["carried_on_month_before"] = f"{old[i]['share_of_previous_step']:.1%}" if i else "–"
             rows.append(row)
         table = pd.DataFrame(rows)
         table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
-        self._record("From free to paid", table, charts.funnel(steps), filters, month)
-        lost = min(range(1, 4), key=lambda i: steps[i]["share_of_previous_step"])
+        self._record(PROFILE.funnel["title"], table, None, filters, month, visuals.river(steps, PROFILE.funnel["title"]))
+        lost = min(range(1, LAST_STEP + 1), key=lambda i: steps[i]["share_of_previous_step"])
         result = {
-            "summary": f"{steps[-1]['count']:,} of {steps[0]['count']:,} free listeners upgraded ({steps[-1]['share_of_start']:.1%})",
+            "summary": f"{steps[-1]['count']:,} of {steps[0]['count']:,} {PROFILE.funnel['of']} {PROFILE.funnel['did']} ({steps[-1]['share_of_start']:.1%})",
             **self._scope(filters, month), "steps": rows,
-            "biggest_loss": f"{steps[lost - 1]['step']} to {steps[lost]['step']}: {steps[lost - 1]['count'] - steps[lost]['count']:,} listeners stopped, {steps[lost]['share_of_previous_step']:.1%} carried on",
-            "notes": self._small([("free listeners", steps[0]["count"])], "people"),
+            "biggest_loss": f"{steps[lost - 1]['step']} to {steps[lost]['step']}: {steps[lost - 1]['count'] - steps[lost]['count']:,} {PEOPLE} stopped, {steps[lost]['share_of_previous_step']:.1%} carried on",
+            "notes": self._small([(PROFILE.funnel["of"], steps[0]["count"])], "people"),
         }
         if old:
-            moved = max(range(1, 4), key=lambda i: abs(steps[i]["share_of_previous_step"] / max(old[i]["share_of_previous_step"], 1e-9) - 1))
+            moved = max(range(1, LAST_STEP + 1), key=lambda i: abs(steps[i]["share_of_previous_step"] / max(old[i]["share_of_previous_step"], 1e-9) - 1))
             result["biggest_change_from_month_before"] = (f"{steps[moved]['step']}: {steps[moved]['share_of_previous_step']:.1%} carried on, compared with "
                                                           f"{old[moved]['share_of_previous_step']:.1%}")
         return result
@@ -443,12 +453,12 @@ class FlintTools:
         rows = [{"signed_up": period_name(m), "people": int(r["size"]), **{f"week_{w}": "not yet" if pd.isna(r[w]) else f"{r[w]:.0%}" for w in weeks}} for m, r in curves.iterrows()]
         table = pd.DataFrame(rows)
         table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
-        self._record("Share still listening, by sign-up month", table, charts.retention(curves, height=290), filters)
+        self._record(f"Share {PROFILE.product['still']}, by sign-up month", table, charts.retention(curves, height=290), filters)
         day30 = measure(select(filters), "retention", ["period"])
         day30 = day30[(day30["size"] > 0) & (day30.index <= end)]["value"]
         return {
             "summary": f"30-day retention was {show('retention', day30.iloc[-1])} in {period_name(day30.index[-1])}",
-            **self._scope(filters), "rows": rows, "rows_mean": "share of each month's sign-ups who played something in that week after signing up",
+            **self._scope(filters), "rows": rows, "rows_mean": f"share of each month's sign-ups who {PROFILE.product['does']} in that week after signing up",
             "thirty_day_retention": {period_name(k): show("retention", v) for k, v in day30.items()},
             "thirty_day_retention_means": METRICS["retention"].meaning,
             "notes": self._small([(r["signed_up"], r["people"]) for r in rows], "people"),
@@ -460,14 +470,14 @@ class FlintTools:
         active = value_of("active", month, filters)[1]
         if not active:
             raise ValueError(f"Nobody matches {self._who(filters)} in {period_name(month)}")
-        rows = [{"feature": r.feature, "listeners_using_it": f"{r.share:.1%}", "free": show("uses_search", r.free), "premium": show("uses_search", r.premium),
-                 "change_from_month_before": show_change("uses_search", r.change)} for r in use.itertuples()]
+        rows = [{"feature": r.feature, f"{PEOPLE}_using_it": f"{r.share:.1%}", FREE.lower(): show(f"uses_{r.key}", r.free), PAID.lower(): show(f"uses_{r.key}", r.paid),
+                 "change_from_month_before": show_change(f"uses_{r.key}", r.change)} for r in use.itertuples()]
         table = pd.DataFrame(rows)
         table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
-        self._record("Feature use, Free and Premium" if "plan" not in filters else "Feature use", table, charts.features(use, by_plan="plan" not in filters), filters, month)
+        self._record(f"Feature use, {FREE} and {PAID}" if "plan" not in filters else "Feature use", table, charts.features(use, by_plan="plan" not in filters), filters, month)
         return {"summary": f"Most used: {use.iloc[0]['feature']} ({use.iloc[0]['share']:.0%}). Least used: {use.iloc[-1]['feature']} ({use.iloc[-1]['share']:.0%})",
-                **self._scope(filters, month), "active_listeners": active, "rows": rows,
-                "notes": ["Premium listeners listen more in general, so a feature being popular with them doesn't show that it makes people pay", *self._small([("active listeners", active)], "people")]}
+                **self._scope(filters, month), ACTIVE.replace(" ", "_"): active, "rows": rows,
+                "notes": [PROFILE.plans["note"], *self._small([(ACTIVE, active)], "people")]}
 
     def reasons(self, args: dict[str, Any]) -> dict[str, Any]:
         month, filters = self._month(args), self._filters(args)
@@ -484,18 +494,17 @@ class FlintTools:
 
     def priorities(self, args: dict[str, Any]) -> dict[str, Any]:
         month, metric, filters = self._month(args), self._metric(args, "conversion"), self._filters(args)
-        dims = [self._dim(args["dimension"])] if args.get("dimension") else ["device", "country", "age", "channel"]
-        gained = {"conversion": "extra_upgrades", "retention": "extra_listeners_kept", "cancellation": "fewer_cancellations"}
+        dims = [self._dim(args["dimension"])] if args.get("dimension") else FIXED
+        key = (METRICS[metric].gain or "gain").replace(" ", "_")
         rows = []
         for dim in dims:
             if dim in filters:
                 continue
             seg = opportunities(metric, dim, month, filters)
-            rows += [{"by": DIMENSIONS[dim][0], "segment": r.segment, "rate": show(metric, r.value), "size": int(r.size), gained.get(metric, "gain"): int(r.gain)}
+            rows += [{"by": DIMENSIONS[dim][0], "segment": r.segment, "rate": show(metric, r.value), "size": int(r.size), key: int(r.gain)}
                      for r in seg.itertuples() if r.gain > 0]
         if not rows:
             raise ValueError("No segment is behind the overall rate")
-        key = gained.get(metric, "gain")
         rows = sorted(rows, key=lambda r: -r[key])[:8]
         table = pd.DataFrame(rows)
         table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
@@ -518,31 +527,36 @@ class FlintTools:
         table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
         use = feature_use(month, filters)
         self._record("Features used", table, charts.features(use), filters, month)
-        return {"summary": f"{self._who(filters)}: {mine['active']['shown']} active listeners, {mine['active']['value'] / max(all_['active']['value'], 1):.0%} of the total",
+        return {"summary": f"{self._who(filters)}: {mine['active']['shown']} {ACTIVE}, {mine['active']['value'] / max(all_['active']['value'], 1):.0%} of the total",
                 **self._scope(filters, month), "rows": rows, "features_used": {r.feature: f"{r.share:.0%}" for r in use.itertuples()},
-                "notes": self._small([("active listeners", mine["active"]["size"])], "people")}
+                "notes": self._small([(ACTIVE, mine["active"]["size"])], "people")}
 
     def infographic(self, args: dict[str, Any]) -> dict[str, Any]:
         month, filters = self._month(args), self._filters(args)
         if "plan" in filters:
             raise ValueError("The infographic shows upgrades and cancellations, so it can't be limited to one plan")
-        if "app_version" in filters or "tenure" in filters:
-            raise ValueError("The infographic can be limited by device, country, age or channel only")
-        figures = kpis(month, filters, ["active", "signups", "conversion", "retention", "cancellation", "paying"])
+        if set(filters) - set(FIXED):
+            raise ValueError(f"The infographic can only be limited by {', '.join(FIXED)}")
+        figures = kpis(month, filters, PROFILE.dashboard["infographic"])
         if not figures["active"]["size"]:
             raise ValueError(f"Nobody matches {self._who(filters)} in {period_name(month)}")
         steps, use, why = upgrade_funnel(month, filters), feature_use(month, filters), cancel_reasons(month, filters)
         trend = measure(select(filters), "active", ["period"])["value"]
         trend = trend[trend.index <= month].tail(12)
-        names = {"active": "Active listeners", "signups": "New sign-ups", "conversion": "Free to paid", "retention": "30-day retention", "cancellation": "Cancellation rate", "paying": "Paying listeners"}
-        title = f"{self._who(filters) + ': ' if filters else ''}{period_name(month)} at a glance"
-        fig = charts.infographic(title, [(names[k], f["shown"], _capital(f["change_shown"])) for k, f in figures.items()], trend, steps, use, why[why["count"] > 0])
-        self._record("Infographic", None, fig, filters, month)
-        return {"summary": f"Infographic made: {title}", **self._scope(filters, month),
+        title = f"{period_name(month)} at a glance"
+        drawing = visuals.poster(
+            title, self._who(filters), [(_capital(METRICS[k].short or f["label"]), f["shown"], _capital(f["change_shown"]), f["verdict"].replace("no change", "muted")) for k, f in figures.items()],
+            [float(v) for v in trend], (short_name(trend.index[0]), short_name(trend.index[-1])), f"{_capital(ACTIVE)}, {figures['active']['change_shown']}",
+            steps, f"Out of 100 {PROFILE.funnel['of']}", [(r.feature, float(r.share), f"{r.share:.0%}") for r in use.itertuples()],
+            [(r.reason, float(r.count), str(r.count)) for r in why[why["count"] > 0].itertuples(index=False)],
+            f"Simulated data for a made-up {PROFILE.product['kind']}" if PROFILE.product["simulated"] else "",
+        )
+        self._record("Infographic", None, None, filters, month, drawing)
+        return {"summary": f"Infographic made: {title}, {self._who(filters)}", **self._scope(filters, month),
                 "figures": {f["label"]: {"now": f["shown"], "change": f["change_shown"], "better_or_worse": f["verdict"]} for f in figures.values()},
                 "funnel": {s["step"]: s["count"] for s in steps}, "features": {r.feature: f"{r.share:.0%}" for r in use.itertuples()},
                 "cancellation_reasons": dict(zip(why["reason"], map(int, why["count"]))),
-                "notes": self._small([("active listeners", figures["active"]["size"])], "people")}
+                "notes": self._small([(ACTIVE, figures["active"]["size"])], "people")}
 
     # ---- Descriptions for the model ----
 
@@ -567,12 +581,12 @@ class FlintTools:
             "breakdown": ("One metric split by two dimensions at once.", obj({"metric": metric, "row_dimension": dim, "column_dimension": dim, "chart": chart["breakdown"], **scope}, "metric", "row_dimension", "column_dimension")),
             "explain_change": ("Why a metric rose or fell from the month before: finds which segments the change came from, then looks inside the main one. Use for every 'why did X change' question.",
                                obj({"metric": metric, **scope}, "metric")),
-            "funnel": ("Steps from free to paid: active on the free plan, viewed the upgrade page, started payment, upgraded. With the month before.", obj(scope)),
-            "retention": ("Share of each month's sign-ups still listening after 1 to 12 weeks, and 30-day retention by month.", obj({"filters": {**filters, "description": filters["description"] + " Only device, country, age and channel."}})),
-            "features": ("Share of listeners using each feature, for Free and Premium, with the change from the month before.", obj(scope)),
-            "reasons": ("The reasons people gave for cancelling Premium.", obj(scope)),
-            "priorities": ("Where to focus: what each lagging segment would gain by reaching the overall rate. Without a dimension it checks device, country, age and channel.",
-                           obj({"metric": {"type": "string", "enum": ["conversion", "retention", "cancellation"]}, "dimension": dim, **scope}, "metric")),
+            "funnel": (f"{PROFILE.funnel['title']}: {', '.join(s['label'].lower() for s in PROFILE.funnel['steps'])}. With the month before.", obj(scope)),
+            "retention": (f"Share of each month's sign-ups {PROFILE.product['still']} after 1 to 12 weeks, and 30-day retention by month.", obj({"filters": {**filters, "description": filters["description"] + f" Only {', '.join(FIXED)}."}})),
+            "features": (f"Share of {PEOPLE} using each feature, for {FREE} and {PAID}, with the change from the month before.", obj(scope)),
+            "reasons": (f"The reasons people gave for cancelling {PAID}.", obj(scope)),
+            "priorities": (f"Where to focus: what each lagging segment would gain by reaching the overall rate. Without a dimension it checks {', '.join(FIXED)}.",
+                           obj({"metric": {"type": "string", "enum": [k for k, m in METRICS.items() if m.gain]}, "dimension": dim, **scope}, "metric")),
             "profile": ("All headline figures for one segment, such as Android or Germany, against everyone. To compare two named segments, call it once for each.", obj({"dimension": dim, "value": {"type": "string"}, **scope}, "dimension", "value")),
             "infographic": ("A one-page visual summary of a month to save as an image. Use when asked for an infographic, one-pager or visual summary.", obj(scope)),
         }
@@ -581,4 +595,4 @@ class FlintTools:
         return [{"type": "function", "function": {"name": name, "description": text, "parameters": schema}} for name, (text, schema) in self.tool_specs().items()]
 
 
-__all__ = ["Artifact", "FlintTools", "ToolStep", "step_label", "FEATURE_NAMES"]
+__all__ = ["Artifact", "FlintTools", "ToolStep", "step_label"]

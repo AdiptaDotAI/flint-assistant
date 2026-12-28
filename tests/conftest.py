@@ -28,9 +28,17 @@ def call(*calls):
     ]
 
 
+@pytest.fixture(autouse=True)
+def chats_kept_apart(monkeypatch, tmp_path):
+    """Tests must never touch the real saved chats."""
+    monkeypatch.setattr("flint.chats.DB_PATH", tmp_path / "chats.db")
+
+
 @pytest.fixture
-def llm():
+def llm(monkeypatch):
     """A local stand-in for the model. Queue replies as say(...), call(...), a string or an HTTP error code."""
+    for pace in ("WORD_S", "STEP_S", "CHART_S"):
+        monkeypatch.setattr(f"flint.styles.{pace}", 0)
     replies, requests = [], []
 
     class Handler(BaseHTTPRequestHandler):

@@ -108,7 +108,7 @@ def test_the_android_payment_problem_is_found():
     assert run("explain_change", metric="conversion", month=NOV, filters={"device": ["Android"]})[0][key] == result[key]
     by_version = {k: float(v.split("%")[0]) for k, v in result[key].items() if k != "covers"}
     assert by_version["version 6.2"] < 40 < by_version["version 6.1"]
-    assert len(art) == 2
+    assert [bool(a.visual) for a in art] == [True, False, False]  # Before and after, then where it came from, then the versions.
 
 
 @pytest.mark.parametrize(("metric", "month", "segment"), [("cancellation", "2026-10", "Germany"), ("signups", "2026-02", "Friend invite"), ("signups", "2026-05", "Social media")])
@@ -126,7 +126,7 @@ ARGS = {
 def test_every_analysis_gives_figures_and_a_chart(name):
     result, art = run(name, **ARGS.get(name, {}))
     json.dumps(result)
-    assert result["summary"] and art[0].chart is not None
+    assert result["summary"] and (art[0].chart or art[0].visual)
 
 
 @pytest.mark.parametrize("metric", list(METRICS))
