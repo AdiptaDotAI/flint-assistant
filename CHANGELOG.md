@@ -1,0 +1,32 @@
+# Changelog
+
+What changed for people who use Flint. The newest changes come first.
+
+## 28 December 2026
+
+### Added
+
+- Past chats in a sidebar, with rename and delete
+- Edit a question and ask it again
+- Flint can ask you questions first, then tailor its findings
+- Replies appear as they are written, with each analysis step. They can be stopped, and carry on if you leave the page
+- Suggestions while you type
+- Light and dark themes, and layouts for phones and wide screens
+- A monthly story, and a new infographic
+- The product profile: metrics, segments and definitions in one file
+- Guides, screenshots, a license and automatic tests
+
+### Changed
+
+- New home page and dashboard. Every dashboard card has an **Ask** button
+- Pages fade from one to the next instead of jumping
+- A table appears only when you ask for one
+- The product and the assistant are both called Flint, with a new logo
+
+## 26 December 2026
+
+### Added
+
+- A simulated music streaming app as the demo product, stored in SQLite
+- Twelve analyses with charts, and a check of every reply's figures against the results
+- A monthly refresh that adds the latest month

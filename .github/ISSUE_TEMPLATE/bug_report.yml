@@ -1,0 +1,24 @@
+name: Something is wrong
+description: Flint gave a wrong answer, or something didn't work
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: If an answer was wrong, include your question, the reply and what you expected. Leave out keys and private data.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can it be repeated?
+      placeholder: |
+        1. Open the dashboard
+        2. Choose October
+        3. ...
+  - type: input
+    id: setup
+    attributes:
+      label: Your setup
+      placeholder: macOS, Python 3.13, Chrome, Gemini
