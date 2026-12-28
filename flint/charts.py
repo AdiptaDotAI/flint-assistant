@@ -8,7 +8,7 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from flint.metrics import METRICS, dimension_values, short_name, show
+from flint.metrics import METRICS, PRODUCT_NAME, dimension_values, short_name, show
 from flint.theme import CARD, FONT, INK, LINE, MAIN, MIST, MUTED, SCALE, SERIES, STEPS
 
 CHART_TYPES = {"compare": ("bar", "pie"), "trend": ("line", "bar"), "breakdown": ("heatmap", "grouped", "stacked")}
@@ -208,5 +208,5 @@ def infographic(title: str, tiles: list[tuple[str, str, str]], trend: pd.Series,
         for text, size, color, shift in ((label, 11, MUTED, 0), (f"<b>{value}</b>", 21, INK, -14), (note, 10, MUTED, -42)):
             fig.add_annotation(text=text, font=dict(size=size, color=color), xref="paper", yref="paper", x=(i % 3) / 3, y=1.25 - 0.115 * (i // 3), yshift=shift,
                                xanchor="left", yanchor="top", showarrow=False)
-    fig.add_annotation(text="Simulated data for a made-up music app. Made with Flint.", xref="paper", yref="paper", x=0, y=-0.05, xanchor="left", showarrow=False, font=dict(size=10, color=MUTED))
+    fig.add_annotation(text=f"{PRODUCT_NAME}. Simulated data for a made-up music app.", xref="paper", yref="paper", x=0, y=-0.05, xanchor="left", showarrow=False, font=dict(size=10, color=MUTED))
     return fig

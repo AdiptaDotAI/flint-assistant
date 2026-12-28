@@ -10,6 +10,7 @@ from flint.metrics import (
     DB_PATH, DIMENSIONS, METRICS, PRICE, by_segment, contributions, dimension_values, latest_month, measure, months, periods, previous_month,
     retention_curves, upgrade_funnel, value_of,
 )
+from flint.metrics import feature_use
 from flint.tools import FlintTools
 
 NOV = "2026-11"
@@ -178,3 +179,16 @@ def test_weekly_trend_leaves_out_partial_weeks():
 def test_latest_month_is_complete():
     month = latest_month()
     assert one("SELECT COUNT(DISTINCT date) FROM activity WHERE date / 100 = ?", int(month.replace("-", ""))) == pd.Period(month).days_in_month
+
+
+def test_chance_movements_are_not_presented_as_findings():
+    small = run("explain_change", metric="completion", month="2026-08", filters={"device": ["Web"]})[0]
+    assert "normal" in small["size_of_change"] and not {"key_finding", "stands_out"} & set(small)
+    assert "people who started payment" in small["based_on"]
+    for metric, month in (("conversion", NOV), ("cancellation", "2026-10")):
+        assert "size_of_change" not in run("explain_change", metric=metric, month=month)[0]
+
+
+def test_a_feature_is_left_out_until_it_launches():
+    launched = {m: "Daily mixes" in set(feature_use(m)["feature"]) for m in ("2026-08", "2026-09")}
+    assert launched == {"2026-08": False, "2026-09": True}

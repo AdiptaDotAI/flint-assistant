@@ -12,6 +12,7 @@ import plotly.graph_objects as go
 
 from flint import charts
 from flint.charts import CHART_TYPES
+from flint.scope import Scope, View
 from flint.metrics import (
     ADDITIVE,
     DIMENSIONS,
@@ -41,6 +42,7 @@ from flint.metrics import (
     select,
     show,
     show_change,
+    strength,
     upgrade_funnel,
     value_of,
     verdict,
@@ -99,8 +101,9 @@ def step_label(tool: str, args: dict[str, Any] | None = None) -> str:
 class FlintTools:
     """The analyses for one question. Collects the charts, tables and steps they produce."""
 
-    def __init__(self, on_step: Any = None, *, month: str | None = None) -> None:
-        self.default_month = month or latest_month()
+    def __init__(self, on_step: Any = None, *, month: str | None = None, scope: Scope | None = None) -> None:
+        self.scope = scope or Scope(View(month))
+        self.default_month = self.scope.view.month or latest_month()
         self.artifacts: list[Artifact] = []
         self.trace: list[ToolStep] = []
         self._on_step = on_step
@@ -179,6 +182,7 @@ class FlintTools:
         args = dict(args or {})
         t0 = time.perf_counter()
         try:
+            args = self.scope.apply(name, args, self._filters(args), first=not self.trace)
             result = getattr(self, name)(args)
         except Exception as exc:
             # Returned to the model so it can correct its arguments and retry.
@@ -198,6 +202,7 @@ class FlintTools:
         figures = kpis(month, filters, MAIN_METRICS)
         table = pd.DataFrame([{"Metric": _capital(f["label"]), "Now": f["shown"], "Month before": f["previous_shown"], "Change": f["change_shown"]} for f in figures.values()])
         series = measure(select(filters), "active", ["period"])["value"]
+        series = series[series.index <= month]
         self._record("Active listeners by month", table, charts.line("active", series), filters)
         return {
             "summary": "; ".join(f"{f['label']} {f['shown']} ({f['change_shown']})" for f in list(figures.values())[:5]),
@@ -222,6 +227,7 @@ class FlintTools:
             last = pd.Timestamp(latest_month() + "-01") + pd.offsets.MonthEnd(0)
             weeks = [w for w in weeks if w != f"{days[0]:%Y-%m-%d}" and pd.Timestamp(w) + pd.Timedelta(days=6) <= last][-26:]
             df = df[df["period"].isin(weeks)]
+        df = df[df["period"].str[:7] <= self.scope.last_month()]
         if df.empty:
             raise ValueError(f"Nobody matches {self._who(filters)}")
         label = METRICS[metric].label
@@ -311,7 +317,7 @@ class FlintTools:
         check(metric, filters=filters)
         before = previous_month(month)
         now, size = value_of(metric, month, filters)
-        old = value_of(metric, before, filters)[0] if before else None
+        old, old_size = value_of(metric, before, filters) if before else (None, 0)
         delta = change(metric, now, old)
         if delta is None:
             raise ValueError(f"There is no figure for the month before {period_name(month)} to compare with")
@@ -319,7 +325,21 @@ class FlintTools:
         info = {**self._scope(filters, month), "metric": label, "now": show(metric, now), "month_before": show(metric, old),
                 "change": show_change(metric, delta), "better_or_worse": verdict(metric, delta)}
         found = drivers(metric, month, filters)
-        clear = [d for d in found if d["excess"] > 0.2]
+        # A segment has to move more than chance would explain, otherwise a handful of people can look like a finding.
+        clear = [d for d in found if d["excess"] > 0.2 and (d["strength"] is None or d["strength"] >= 2)]
+        overall = strength(metric, now, size, old, old_size)
+        minor = overall is not None and overall < 2 and not any(d["strength"] >= 3 for d in clear)
+        if METRICS[metric].bottom:
+            info["based_on"] = f"{size:,} {METRICS[metric].of} in {period_name(month)}, {old_size:,} the month before"
+        if minor:
+            # Splitting a chance movement would only chart noise, so show how the figure usually moves instead.
+            s = measure(select(filters), metric, ["period"])["value"]
+            s = s[s.index <= month]
+            table = pd.DataFrame({"Month": [period_name(k) for k in s.index], _capital(label): [show(metric, v) for v in s]})
+            self._record(f"{label}, months up to {period_name(month)}", table, charts.line(metric, s), filters)
+            return {"summary": f"{_capital(label)} went from {show(metric, old)} to {show(metric, now)}, which is normal month-to-month movement", **info,
+                    "size_of_change": "Small enough to be normal month-to-month movement. Say this first, and don't suggest a cause",
+                    "notes": self._small([(label, size)], METRICS[metric].of) if METRICS[metric].bottom else []}
         chosen = (clear or found)[0]["dimension"] if found else "device"
         parts = contributions(metric, chosen, month, filters)
 
@@ -356,16 +376,24 @@ class FlintTools:
             }
             now_steps, old_steps = upgrade_funnel(month, inner), upgrade_funnel(before, inner)
             step = max(range(1, 4), key=lambda i: abs(now_steps[i]["share_of_previous_step"] / max(old_steps[i]["share_of_previous_step"], 1e-9) - 1))
-            result["key_finding"] = (f"For {name}, the step that changed most is {now_steps[step - 1]['step']} to {now_steps[step]['step']}: "
-                                     f"{old_steps[step]['share_of_previous_step']:.1%} carried on in {period_name(before)}, {now_steps[step]['share_of_previous_step']:.1%} in {period_name(month)}")
+            finding = (f"For {name}, the step that changed most is {now_steps[step - 1]['step']} to {now_steps[step]['step']}: "
+                       f"{old_steps[step]['share_of_previous_step']:.1%} carried on in {period_name(before)}, {now_steps[step]['share_of_previous_step']:.1%} in {period_name(month)}")
             versions = completion_by_version(month, inner)
             if len(versions) > 1:
                 both = f"{period_name(before)} and {period_name(month)} together"
                 result[f"payment_completion_by_app_version_for_{name}"] = {"covers": both, **{f"version {r.version}": f"{r.value:.1%} of {int(r.size)}" for r in versions.itertuples()}}
                 if step == 3:
-                    result["key_finding"] += ". By app version, payments completed: " + ", ".join(f"{r.version} {r.value:.1%}" for r in versions.itertuples())
+                    finding += ". By app version, payments completed: " + ", ".join(f"{r.version} {r.value:.1%}" for r in versions.itertuples())
                 table = pd.DataFrame({"App version": versions["version"], "Payment completion rate": [show("completion", v) for v in versions["value"]], "People who started payment": versions["size"]})
                 self._record(f"Payments completed by app version, {both}", table, charts.bars("completion", [f"Version {v}" for v in versions["version"]], list(versions["value"])), inner)
+                if step == 3 and not clear:
+                    # Nothing else stands out, so the versions are the finding and their chart comes first.
+                    self.artifacts.insert(len(self.artifacts) - 2, self.artifacts.pop())
+            result["key_finding"] = finding
+            if step == 3 and not clear and len(versions) > 1:
+                gap = versions.sort_values("value")
+                result["summary"] = (f"{_capital(label)} went from {show(metric, old)} to {show(metric, now)}. The clearest difference is between app versions: "
+                                     f"{gap.iloc[0]['version']} completed {gap.iloc[0]['value']:.1%} of payments, {gap.iloc[-1]['version']} completed {gap.iloc[-1]['value']:.1%}")
         if metric in ("cancellation", "cancellations") and "tenure" not in inner:
             why = cancel_reasons(month, inner)
             result[f"reasons_for_{name}"] = {r.reason: {"this_month": int(r.count), "month_before": int(r.before)} for r in why.itertuples(index=False)}
@@ -406,7 +434,9 @@ class FlintTools:
 
     def retention(self, args: dict[str, Any]) -> dict[str, Any]:
         filters = self._filters(args)
-        curves = retention_curves(filters, cohorts=8)
+        end = self.scope.last_month()
+        curves = retention_curves(filters, cohorts=99)
+        curves = curves[curves.index <= end].tail(8)
         if curves.empty:
             raise ValueError(f"No sign-ups match {self._who(filters)}")
         weeks = [w for w in (1, 2, 4, 8, 12) if w in curves.columns]
@@ -415,7 +445,7 @@ class FlintTools:
         table.columns = [_capital(c.replace("_", " ")) for c in table.columns]
         self._record("Share still listening, by sign-up month", table, charts.retention(curves, height=290), filters)
         day30 = measure(select(filters), "retention", ["period"])
-        day30 = day30[day30["size"] > 0]["value"]
+        day30 = day30[(day30["size"] > 0) & (day30.index <= end)]["value"]
         return {
             "summary": f"30-day retention was {show('retention', day30.iloc[-1])} in {period_name(day30.index[-1])}",
             **self._scope(filters), "rows": rows, "rows_mean": "share of each month's sign-ups who played something in that week after signing up",

@@ -22,17 +22,49 @@ def page(app):
     return " ".join(m.value for m in app.markdown)
 
 
-@pytest.mark.parametrize("tab", ["Chat", "Dashboard"])
+@pytest.mark.parametrize("tab", ["Ask Flint", "Dashboard"])
 def test_both_pages_show_the_calculated_figures(app, tab):
     press(app, tab)
     for figure in kpis(latest_month(), None, ["active", "signups", "conversion", "retention", "cancellation"]).values():
         assert f"<strong>{figure['shown']}</strong>" in page(app)
 
 
-def test_first_screen_says_what_flint_covers(app):
-    assert "What do you want to know" in page(app)
-    for text in ("made-up music app", "simulated"):
+def test_first_screen_names_the_product_and_its_analyst(app):
+    for text in ("What do you want to know", "Listener Insights", "Flint, your AI analyst", "made-up music app", "simulated"):
         assert text in page(app)
+
+
+def test_changing_filters_mid_chat_changes_the_next_answer(app, llm):
+    """The model keeps asking for Android in November after the user has moved to Web in August."""
+    stale = call(("explain_change", {"metric": "completion", "month": "2026-11", "filters": {"device": ["Android"]}}))
+    app.selectbox(key="filter_device").select("Android").run()
+    llm.replies += [stale, say("Fell"), stale, say("Changed"), stale, say("Again")]
+    app.chat_input[0].set_value("Why did payment completion fall in November on Android?").run()
+    assert "ask_again" not in [b.key for b in app.button]
+
+    app.selectbox(key="filter_device").select("Web").run()
+    app.selectbox(key="filter_month").select("2026-08").run()
+    assert "August 2026 · Web" in page(app)
+    app.chat_input[0].set_value("Why did it change?").run()
+    assert not app.exception
+    assert app.session_state.messages[-1]["artifacts"][0].title == "Payment completion rate, months up to August 2026 · Web"
+
+    app.selectbox(key="filter_device").select("iPhone").run()
+    app.button(key="ask_again").click().run()
+    assert app.session_state.messages[-2]["content"] == "Why did it change?"
+    assert "August 2026 · iPhone" in app.session_state.messages[-1]["artifacts"][0].title
+
+
+def test_asking_again_swaps_the_month_and_segment(app, llm):
+    app.selectbox(key="filter_device").select("Android").run()
+    llm.replies += [say("One"), say("Two")]
+    app.chat_input[0].set_value("Why did Android upgrades fall in November?").run()
+    app.selectbox(key="filter_device").select("Web").run()
+    app.selectbox(key="filter_month").select("2026-08").run()
+    app.button(key="ask_again").click().run()
+    assert app.session_state.messages[-2]["content"] == "Why did Web upgrades fall in August?"
+    press(app, "Clear")
+    assert app.selectbox(key="filter_device").value == "All devices"
 
 
 def test_a_card_asks_the_question_it_shows(app, llm):
@@ -43,7 +75,7 @@ def test_a_card_asks_the_question_it_shows(app, llm):
     app.selectbox(key="filter_country").select("India").run()
     press(app, "Dashboard")
     assert app.selectbox(key="filter_country").value == "India"
-    press(app, "Chat")
+    press(app, "Ask Flint")
     assert "Answer" in page(app) and app.selectbox(key="filter_country").value == "India"
 
 
@@ -86,7 +118,7 @@ def test_chat_keeps_context_and_survives_repeated_charts(app, llm):
         assert not app.exception
     assert [m["content"] for m in app.session_state.messages] == ["Where do people stop?", "First", "And again?", "Second"]
     earlier = [m["content"] for m in llm.requests[2]["messages"][1:]]
-    assert earlier[0].startswith("Where do people stop? (On screen:") and earlier[1:] == ["First", "And again?"]
+    assert earlier[0].startswith("Where do people stop? (On screen:") and earlier[1] == "First" and earlier[2].startswith("And again? (On screen:")
 
 
 def test_failed_answer_can_be_retried(app, llm):

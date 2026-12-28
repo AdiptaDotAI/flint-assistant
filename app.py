@@ -1,4 +1,4 @@
-"""Flint's page: a chat that can explain the product's figures, with the dashboard one click away."""
+"""The page: Flint, an AI analyst that explains the product's figures, with the dashboard one click away."""
 
 from __future__ import annotations
 
@@ -10,13 +10,14 @@ from typing import Any
 import streamlit as st
 
 from flint import charts
-from flint.agent import FlintUnavailable, View, ask_flint, resolve_llm_config, step_label
+from flint.agent import FlintUnavailable, ask_flint, resolve_llm_config, step_label
 from flint.metrics import (
     ASSISTANT_NAME,
     DIMENSIONS,
     FEATURE_NAMES,
     METRICS,
     PRICE,
+    PRODUCT_NAME,
     Filters,
     brief,
     dimension_values,
@@ -29,9 +30,10 @@ from flint.metrics import (
     select,
     upgrade_funnel,
 )
+from flint.scope import Scope, View
 from flint.styles import FLINT_CSS
 
-st.set_page_config(page_title=f"{ASSISTANT_NAME} · AI analyst for product teams", page_icon="✦", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title=PRODUCT_NAME, page_icon="✦", layout="wide", initial_sidebar_state="collapsed")
 st.html(FLINT_CSS)
 
 CHART_CFG = {
@@ -43,7 +45,7 @@ CHART_CFG = {
 LLM_CONFIG = resolve_llm_config(st.secrets)
 KPI_TILES = ["active", "signups", "conversion", "retention", "cancellation"]
 FILTERS = {"device": "All devices", "country": "All countries", "channel": "All sign-up sources"}
-CHAT, DASHBOARD = "Chat", "Dashboard"
+CHAT, DASHBOARD = f"Ask {ASSISTANT_NAME}", "Dashboard"
 DIG_DEEPER = "Dig deeper: split that finding in other ways"
 
 
@@ -117,6 +119,7 @@ def _chat_html(text: str) -> str:
 
 def _go(page: str) -> None:
     st.session_state.page = page
+    st.session_state.moves = st.session_state.get("moves", 0) + 1
 
 
 def _new_chat() -> None:
@@ -150,15 +153,43 @@ def _view() -> View:
     return View(month=state.get("filter_month") or months()[-1], filters=filters)
 
 
-def _view_name(view: View) -> str:
-    return " · ".join([period_name(view.month), *(v for values in view.filters.values() for v in values)])
+def _clear_filters() -> None:
+    for dim, everyone in FILTERS.items():
+        st.session_state[f"filter_{dim}"] = everyone
+
+
+def _asked() -> list[dict]:
+    return [m for m in st.session_state.messages if m["role"] == "user"]
+
+
+def _scope(view: View) -> Scope:
+    """What the user has said since they last changed the filters. Anything before that no longer applies."""
+    asked, since = _asked(), []
+    for m in reversed(asked):
+        if m["view"] != view:
+            break
+        since.append(m["content"])
+    return Scope(view, said=" ".join(since), moved=len(since) < len(asked))
+
+
+def _ask_again() -> None:
+    """Repeat the last question for the filters chosen since, swapping any it named from the old ones."""
+    last = next((m for m in reversed(_asked()) if m["content"] != DIG_DEEPER), None)
+    if last is None:
+        return
+    old, new, question = last["view"], _view(), last["content"].replace(" Look at all listeners.", "")
+    swaps = [(period_name(old.month).split()[0], period_name(new.month).split()[0])]
+    swaps += [(old.filters[d][0], new.filters[d][0]) for d in old.filters if d in new.filters]
+    for before, after in swaps:
+        question = re.sub(rf"\b{re.escape(before)}\b", after, question)
+    _enqueue(question)
 
 
 def _history() -> list[tuple[str, str]]:
     """Answered question and reply pairs, oldest first, with what was on screen."""
     msgs = st.session_state.messages
     return [
-        (f"{asked['content']} (On screen: {_view_name(asked['view'])})", reply["content"])
+        (f"{asked['content']} (On screen: {asked['view'].name})", reply["content"])
         for asked, reply in zip(msgs, msgs[1:])
         if asked["role"] == "user" and reply["role"] == "assistant" and not reply.get("failed")
     ]
@@ -180,13 +211,13 @@ def _answer(question: str, view: View) -> dict:
         status.markdown("• That model is busy, trying another…")
 
     try:
-        ans = ask_flint(question, LLM_CONFIG, view=view, history=_history(), on_step=on_step, on_text=on_text, on_retry=on_retry)
+        ans = ask_flint(question, LLM_CONFIG, view=view, scope=_scope(view), history=_history(), on_step=on_step, on_text=on_text, on_retry=on_retry)
     except FlintUnavailable as exc:
         return {"role": "assistant", "content": f"**I couldn't answer that.** {exc}", "failed": True}
     except Exception:
         logging.getLogger("flint").exception("Answering failed")
         return {"role": "assistant", "content": "**I couldn't answer that.** Something went wrong on my side.", "failed": True}
-    return {"role": "assistant", "content": ans.text, "artifacts": ans.artifacts, "trace": ans.trace, "suggestions": ans.suggestions, "duration_ms": ans.duration_ms}
+    return {"role": "assistant", "content": ans.text, "artifacts": ans.artifacts, "trace": ans.trace, "suggestions": ans.suggestions, "note": ans.note, "duration_ms": ans.duration_ms}
 
 
 def _show_latest(turns: int) -> None:
@@ -200,18 +231,28 @@ def _show_latest(turns: int) -> None:
     )
 
 
+def _show_top(moves: int) -> None:
+    """Start a newly opened page at its top, not where the last one was scrolled to."""
+    st.html(
+        f"""<script>/* {moves} */ document.querySelector('[data-testid="stMain"]')?.scrollTo(0, 0);</script>""",
+        unsafe_allow_javascript=True,
+    )
+
+
 def _picks(options: list[str], key: str, width: str = "stretch") -> None:
     for i, prompt in enumerate(options):
         st.button(prompt, key=f"pick_{key}_{i}", on_click=_enqueue, args=(prompt,), disabled=CANT_ASK, width=width)
 
 
 def _bot_head() -> None:
-    st.markdown(f'<div class="askf-bot-head"><div class="flint-mark"></div><span>{ASSISTANT_NAME}</span></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="askf-bot-head"><div class="flint-spark"></div><span>{ASSISTANT_NAME}</span></div>', unsafe_allow_html=True)
 
 
 def _render_answer(m: dict, idx: int) -> None:
     _bot_head()
     st.markdown(_chat_html(m["content"]), unsafe_allow_html=True)
+    if m.get("note"):
+        st.markdown(f'<div class="askf-note">{html.escape(m["note"])}</div>', unsafe_allow_html=True)
     for j, art in enumerate(m.get("artifacts") or []):
         if art.chart is not None:
             with st.container(key=f"askf_chart_{idx}_{j}"):
@@ -249,10 +290,16 @@ def _filters() -> None:
         st.selectbox("Month", options, format_func=period_name, key="filter_month", disabled=BUSY, label_visibility="collapsed", width=158)
         for (dim, everyone), width in zip(FILTERS.items(), (130, 144, 180)):
             st.selectbox(DIMENSIONS[dim][0], [everyone, *dimension_values(dim)], key=f"filter_{dim}", disabled=BUSY, label_visibility="collapsed", width=width)
+        if _view().filters:
+            st.button("Clear", key="clear_filters", icon=":material/close:", on_click=_clear_filters, disabled=BUSY, type="tertiary", help="Remove the device, country and sign-up source filters")
 
 
 def _composer(placeholder: str, *, filters: bool = True) -> None:
     with st.container(key="askf_composer"):
+        if filters and not BUSY and _asked() and _asked()[-1]["view"] != _view():
+            with st.container(key="askf_changed", horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
+                st.markdown(f"Now set to **{_view().name}**. The answers above haven't changed.")
+                st.button("Ask the last question again", key="ask_again", icon=":material/refresh:", on_click=_ask_again, disabled=CANT_ASK)
         st.chat_input(placeholder, key="askf_input", on_submit=_submit_input, disabled=CANT_ASK)
         if filters:
             _filters()
@@ -266,7 +313,7 @@ def _headline(view: View, key: str) -> None:
     question = _why(news["metric"], kpis(view.month, None, [news["metric"]])[news["metric"]], view.month)
     with st.container(key=f"flint_headline_{key}"):
         st.markdown(
-            f'<div class="flint-label"><i></i>{period_name(view.month).split()[0]}\'s biggest change</div><div class="flint-headline">{html.escape(news["headline"])}</div>'
+            f'<div class="flint-label"><i></i>{period_name(view.month).split()[0]}\'s biggest change{", all listeners" if view.filters else ""}</div><div class="flint-headline">{html.escape(news["headline"])}</div>'
             f'<div class="flint-detail">{html.escape(news["detail"])}</div>', unsafe_allow_html=True)
         st.button("Ask why", key="ask_headline", icon=":material/arrow_forward:", icon_position="right", on_click=_enqueue,
                   args=(question + (" Look at all listeners." if view.filters else ""),), disabled=CANT_ASK, help=question)
@@ -292,17 +339,18 @@ def _home(view: View, figures: dict[str, dict[str, Any]]) -> None:
     name = period_name(view.month).split()[0]
     movers = [m for m in ("conversion", "cancellation", "retention") if figures[m]["change"]]
     movers.sort(key=lambda m: (figures[m]["verdict"] != "worse", -abs(figures[m]["change"])))
+    segment = next(iter(view.filters.values()), None)
     cards = [
         ("Explain", ":material/query_stats:", _why(movers[0], figures[movers[0]], view.month) if movers else f"Summarise {name} for me"),
-        ("Compare", ":material/compare_arrows:", "Compare Android and iPhone"),
+        ("Compare", ":material/compare_arrows:", f"How does {segment[0]} compare with everyone?" if segment else "Compare Android and iPhone"),
         ("Decide", ":material/target:", "Where should we focus to get more upgrades?"),
         ("Present", ":material/auto_awesome_mosaic:", f"Create an infographic for {name}"),
     ]
     main, side = st.columns([2.35, 1], gap="large")
     with main, st.container(key="flint_hero"):
         st.markdown(
-            '<div class="flint-pill"><i></i>AI analyst for product teams</div><div class="flint-hello">What do you want to know <em>about your listeners?</em></div>'
-            '<p class="flint-intro">Ask in plain words. Flint finds what changed and why, then shows you the charts. This demo covers a made-up music app, with simulated data.</p>',
+            f'<div class="flint-pill"><div class="flint-spark"></div>{ASSISTANT_NAME}, your AI analyst</div><div class="flint-hello">What do you want to know <em>about your listeners?</em></div>'
+            '<p class="flint-intro">Ask Flint in plain words. It finds what changed and where, then shows you the charts. This demo covers a made-up music app, with simulated data.</p>',
             unsafe_allow_html=True)
         _no_key()
         _composer("Why did upgrades drop on Android?")
@@ -324,7 +372,7 @@ def _conversation() -> None:
     with st.container(key="flint_thread"):
         for i, m in enumerate(msgs):
             if m["role"] == "user":
-                st.markdown(f'<div class="askf-user"><div>{html.escape(m["content"])}</div><span>{html.escape(_view_name(m["view"]))}</span></div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="askf-user"><div>{html.escape(m["content"])}</div><span>{html.escape(m["view"].name)}</span></div>', unsafe_allow_html=True)
                 continue
             _render_answer(m, i)
             if i != len(msgs) - 1:
@@ -340,7 +388,7 @@ def _conversation() -> None:
         _show_latest(len(msgs))
         live = st.container(key="askf_live") if BUSY else None
     # The message box comes before the answer is worked out, so that it stays on screen meanwhile.
-    _composer("Ask a follow-up")
+    _composer(f"Ask {ASSISTANT_NAME} a follow-up")
     if live:
         with live:
             _bot_head()
@@ -398,7 +446,7 @@ def _dashboard(view: View, figures: dict[str, dict[str, Any]]) -> None:
             for col, card in zip(st.columns(2, gap="medium"), pair):
                 with col:
                     _card(*card)
-    _composer("Ask about this dashboard", filters=False)
+    _composer(f"Ask {ASSISTANT_NAME} about this dashboard", filters=False)
 
 
 def _about() -> None:
@@ -428,7 +476,7 @@ CANT_ASK = BUSY or LLM_CONFIG is None
 
 page, chatting = st.session_state.page, bool(st.session_state.messages)
 with st.container(key="flint_bar", horizontal=True, horizontal_alignment="distribute", vertical_alignment="center"):
-    st.markdown(f'<div class="flint-brand"><div class="flint-mark"></div>{ASSISTANT_NAME}</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="flint-brand"><div class="flint-logo"><i></i><i></i><i></i><i></i></div>{PRODUCT_NAME}</div>', unsafe_allow_html=True)
     with st.container(key="flint_tabs", horizontal=True, gap=None, width="content"):
         for tab in (CHAT, DASHBOARD):
             st.button(tab, key=f"tab_{tab}", type="primary" if tab == page else "tertiary", on_click=_go, args=(tab,), disabled=BUSY)
@@ -444,3 +492,5 @@ if page == CHAT and chatting:
 else:
     shown = kpis(current.month, current.filters, KPI_TILES)
     (_home if page == CHAT else _dashboard)(current, shown)
+    if st.session_state.get("moves"):
+        _show_top(st.session_state.moves)

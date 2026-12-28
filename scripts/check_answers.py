@@ -17,10 +17,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from flint.agent import FlintUnavailable, View, _data_context, _unsupported, _view_context, ask_flint, resolve_llm_config  # noqa: E402
+from flint.scope import Scope  # noqa: E402
 from flint.tools import FlintTools  # noqa: E402
 
 NOV, OCT = "2026-11", "2026-10"
 ANDROID, INDIA = {"device": ["Android"]}, {"country": ["India"]}
+# A message can carry its own month and filters, for when the user changes them during a chat.
 # (messages, month and filters on screen, tools of which at least one is expected, filters it should use, words the reply must include)
 CASES = [
     (["Hi, what can you do?"], NOV, {}, set(), None, []),
@@ -36,6 +38,11 @@ CASES = [
     (["Show active listeners by country as a pie chart"], NOV, {}, {"compare"}, {}, ["United States"]),
     (["Create an infographic for Germany"], NOV, {}, {"infographic"}, {"country": ["Germany"]}, []),
     (["Why did the free-to-paid rate fall in November?", "Dig deeper: split that finding in other ways"], NOV, {}, {"breakdown", "compare", "explain_change", "funnel"}, None, []),
+    ([("Why did payment completion fall?", NOV, ANDROID), "Why did payment completion change?"], "2026-08", {"device": ["Web"]}, {"explain_change"}, {"device": ["Web"]}, ["Web", "August"]),
+    ([("Why did the free-to-paid rate fall?", NOV, ANDROID), "Summarise this for me"], OCT, {"country": ["Germany"]}, {"overview", "infographic"}, {"country": ["Germany"]}, ["Germany"]),
+    (["Which features are used most?"], "2026-08", {"device": ["Web"], "country": ["India"]}, {"features"}, {"device": ["Web"], "country": ["India"]}, []),
+    (["What about Android?"], NOV, {"device": ["Web"]}, {"overview", "profile"}, None, ["Android"]),
+    (["Why did the cancellation rate rise?"], NOV, {}, {"explain_change"}, {}, ["fell"]),
     (["How much did we spend on marketing?"], NOV, {}, set(), None, []),
     (["Is this data real?"], NOV, {}, set(), None, ["simulated"]),
 ]
@@ -56,13 +63,18 @@ def backwards(text: str) -> list[str]:
 def check(case: tuple) -> tuple[bool, str]:
     messages, month, on_screen, tools, filters, words = case
     history: list[tuple[str, str]] = []
+    asked: list[tuple[str, View]] = []
     sources: list[str] = []
     try:
         for message in messages:
-            view = View(month, on_screen)
-            answer = ask_flint(message, CONFIG, view=view, history=history)
-            history.append((message, answer.text))
-            sources += [_data_context(), _view_context(view), *(json.dumps(FlintTools(month=month).call_tool(s.tool, s.args)) for s in answer.trace)]
+            message, *seen = (message,) if isinstance(message, str) else message
+            view = View(*(seen or (month, on_screen)))
+            asked.append((message, view))
+            since = [m for m, v in asked if v == view]
+            scope = Scope(view, " ".join(since), len(since) < len(asked))
+            answer = ask_flint(message, CONFIG, view=view, scope=scope, history=history)
+            history.append((f"{message} (On screen: {view.name})", answer.text))
+            sources += [_data_context(), _view_context(view), *(json.dumps(FlintTools(scope=scope).call_tool(s.tool, s.args)) for s in answer.trace)]
     except FlintUnavailable as exc:
         return False, f"FAIL {messages}\n  {exc}"
     problems = []

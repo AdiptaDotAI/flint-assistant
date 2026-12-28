@@ -20,7 +20,8 @@ from flint.simulate import FEATURES
 ROOT = Path(__file__).resolve().parents[1]
 DB_PATH = ROOT / "data" / "flint.db"
 
-ASSISTANT_NAME = "Flint"
+PRODUCT_NAME = "Listener Insights"
+ASSISTANT_NAME = "Flint"  # The AI analyst inside the product.
 PRICE = 10.99  # US dollars a month for Premium.
 SMALL_SAMPLE = 50  # Rates based on fewer listeners than this are flagged.
 MIN_CELL = 20  # In cross-tabs they are left out below this.
@@ -283,6 +284,25 @@ def verdict(metric: str, delta: float | None) -> str:
     return "better" if (delta > 0) != METRICS[metric].lower_is_better else "worse"
 
 
+def strength(metric: str, now: float | None, size: int, before: float | None, size_before: int) -> float | None:
+    """How far a change is beyond chance, in standard errors. Under 2 is normal month-to-month movement.
+
+    None for running totals such as active listeners, where most people are the same from month to month.
+    """
+    if now is None or before is None or pd.isna(now) or pd.isna(before):
+        return 0.0
+    if METRICS[metric].unit == "percent":
+        if not size or not size_before:
+            return 0.0
+        pooled = (now * size + before * size_before) / (size + size_before)
+        error = (pooled * (1 - pooled) * (1 / size + 1 / size_before)) ** 0.5
+    elif metric in ("signups", "upgrades", "cancellations"):
+        error = (now + before) ** 0.5
+    else:
+        return None
+    return abs(now - before) / error if error else 0.0
+
+
 def kpis(month: str, filters: Filters | None = None, metrics: list[str] | None = None) -> dict[str, dict[str, Any]]:
     before = previous_month(month)
     out = {}
@@ -348,7 +368,8 @@ def drivers(metric: str, month: str, filters: Filters | None = None) -> list[dic
         seg["excess"] = seg["share"] - base
         top = seg.sort_values("excess", ascending=False).iloc[0]
         out.append({"dimension": dim, "segment": top["segment"], "share": float(top["share"]), "expected": float(base[top.name]), "excess": float(top["excess"]),
-                    "value": float(top["value"]), "previous": float(top["value_before"]), "size": int(top["size"])})
+                    "value": float(top["value"]), "previous": float(top["value_before"]), "size": int(top["size"]),
+                    "strength": strength(metric, top["value"], int(top["size"]), top["value_before"], int(top["size_before"]))})
     return sorted(out, key=lambda d: -d["excess"])
 
 
@@ -392,8 +413,10 @@ def feature_use(month: str, filters: Filters | None = None) -> pd.DataFrame:
     """Share of active listeners using each feature, overall and by plan, against the month before."""
     df, before = select(filters, month), previous_month(month)
     old = select(filters, before) if before else None
-    rows = []
+    everyone, rows = select(None, month), []
     for f, name in FEATURE_NAMES.items():
+        if not everyone[f].any():
+            continue  # Not launched yet.
         metric = f"uses_{f}"
         plan = measure(df, metric, ["plan"])["value"]
         now = measure(df, metric).iloc[0]["value"]

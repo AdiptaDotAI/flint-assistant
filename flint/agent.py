@@ -12,7 +12,7 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from flint.metrics import (
@@ -20,7 +20,7 @@ from flint.metrics import (
     FEATURE_NAMES,
     METRICS,
     PRICE,
-    Filters,
+    PRODUCT_NAME,
     dimension_values,
     kpis,
     latest_month,
@@ -28,6 +28,7 @@ from flint.metrics import (
     period_name,
     releases_in,
 )
+from flint.scope import Scope, View
 from flint.tools import MAIN_METRICS, Artifact, FlintTools, ToolStep, step_label
 
 logger = logging.getLogger("flint")
@@ -41,7 +42,7 @@ GEMINI_MODELS = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-f
 SWITCH_TIMEOUT_S = 12
 LAST_TIMEOUT_S = 30
 
-__all__ = ["Artifact", "FlintTools", "FlintUnavailable", "ToolStep", "ask_flint", "resolve_llm_config", "step_label"]
+__all__ = ["Artifact", "FlintTools", "FlintUnavailable", "ToolStep", "View", "ask_flint", "resolve_llm_config", "step_label"]
 
 
 @dataclass
@@ -50,16 +51,9 @@ class AgentAnswer:
     artifacts: list[Artifact] = field(default_factory=list)
     trace: list[ToolStep] = field(default_factory=list)
     suggestions: list[str] = field(default_factory=list)
+    note: str = ""
     model: str | None = None
     duration_ms: int | None = None
-
-
-@dataclass(frozen=True)
-class View:
-    """What the dashboard is showing when a question is asked."""
-
-    month: str | None = None
-    filters: Filters = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------- model configuration
@@ -104,26 +98,27 @@ def resolve_llm_config(secrets: Any = None) -> LLMConfig | None:
 
 # ---------------------------------------------------------------- conversation
 
-INSTRUCTIONS = """You are Flint, a product analytics assistant. You sit beside a dashboard and help product managers understand a music streaming app: what changed, where it came from and what to look at next. Be natural, clear and concise.
+INSTRUCTIONS = """You are Flint, the AI analyst inside {product}, a product analytics tool. You help product managers understand a music streaming app: what changed, where it came from and what to look at next. Be natural, clear and concise.
 
 # The product and its data
 {context}
 
 # On the user's screen now
 {view}
-Questions such as "why did this fall?" are about what is on screen. Use that month and pass those filters to every tool, unless the user names something else or asks to compare across it. Filters named earlier in the conversation carry over to follow-ups that still concern them, such as "and in India?" after a question about Android.
+The user chose this month and these filters. Every question is about them, and tools apply them for you, unless the question names something else ("what about Android?") or asks to look across a filter ("compare devices"). The user can change them at any time, so earlier replies may cover another month or segment. Go by the "On screen" note on the latest question, not by earlier replies, and say in your answer which segment and month it covers.
+If a question assumes something the figures contradict, such as asking why a rate fell when it rose, say so first.
 
 # Using tools
 - Every figure you state must come from a tool result in this turn, from this message or from earlier in the conversation. Never estimate or invent one. If the data can't answer a question, say so and say what you can answer instead.
 - Greetings, thanks, questions about you, the data or definitions, and requests to rewrite earlier findings need no tools.
 - Your tools draw the charts, so never say you can't make one. When asked for a chart, call the tool that draws it, even if you already have the figures. If a chart type isn't available, draw the closest one and say so.
-- For "why did X change", call explain_change. It already looks inside the main segment, so read all of its result before replying. If it returns a key_finding, lead with that.
+- For "why did X change", call explain_change. It already looks inside the main segment, so read all of its result before replying. If it returns a key_finding, the bold sentence must state it, including any app version it names. Don't lead with what didn't stand out. If it returns size_of_change, the honest answer is that nothing much changed: say so in the bold sentence, give the overall figures, and stop there.
 - To compare two or three named segments ("Compare Android and iPhone") without a metric, call profile for each and lead with the figures that differ most, not with size.
 - For everything else, call the 1 to 3 tools that answer the question, together where possible.
 - When asked to dig deeper, take the main figure of your last reply and split it in ways you haven't yet, using compare or breakdown. Lead with the biggest real difference and say where differences are small.
 - Use a tool's own "change" and "better_or_worse" wording. Don't work out directions yourself. A higher cancellation rate is worse.
-- The data shows where and when something happened, not why. Say "came from Android" or "started with version 6.2", never "driven by", "caused by" or "due to". Offer causes only as things to check.
-- Pass on any notes about small groups.
+- The data shows where and when something happened, not why. Say "came from Android" or "started with version 6.2", never "because", "driven by", "drove", "caused by" or "due to". Offer causes only as things to check.
+- Pass on any notes about small groups. "based_on" is how many people a rate is out of, not how many completed or upgraded.
 
 # Replying
 - Start data answers with one bold sentence that answers the question. Follow with 2 to 4 "- " bullets giving the findings with exact figures and the month they cover.
@@ -306,11 +301,14 @@ def ask_flint(
     *,
     view: View | None = None,
     history: list[tuple[str, str]] | None = None,
+    scope: Scope | None = None,
     on_step: Any = None,
     on_text: Any = None,
     on_retry: Any = None,
 ) -> AgentAnswer:
     """Answer one message. Raises FlintUnavailable when no configured model can.
+
+    scope says what the user has said since choosing the view. Without it, everything in history counts.
 
     on_step(ToolStep) runs after each analysis, on_text(str) with the reply so far, and on_retry() when a
     model fails and the turn starts again on the next one.
@@ -318,12 +316,13 @@ def ask_flint(
     import openai
 
     view = view or View()
+    scope = scope or Scope(view, said=" ".join([*(asked for asked, _ in history or []), question]))
     client = openai.OpenAI(api_key=config.api_key, base_url=config.base_url, max_retries=0)
-    system = INSTRUCTIONS.replace("{context}", _data_context()).replace("{view}", _view_context(view))
+    system = INSTRUCTIONS.replace("{context}", _data_context()).replace("{view}", _view_context(view)).replace("{product}", PRODUCT_NAME)
     messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
     for asked, answered in (history or [])[-8:]:
         messages += [{"role": "user", "content": asked}, {"role": "assistant", "content": answered[:2000]}]
-    messages.append({"role": "user", "content": question})
+    messages.append({"role": "user", "content": f"{question} (On screen: {view.name})"})
 
     t0 = time.perf_counter()
     limited = False
@@ -332,7 +331,7 @@ def ask_flint(
     for attempt, model in enumerate(attempts):
         if attempt and on_retry is not None:
             on_retry()
-        tools = FlintTools(on_step=on_step, month=view.month)
+        tools = FlintTools(on_step=on_step, scope=replace(scope, overrides={}))
         timed = client.with_options(timeout=LAST_TIMEOUT_S if attempt == len(attempts) - 1 else SWITCH_TIMEOUT_S)
         try:
             text, suggestions = _split_next(_run_turn(timed, model, messages, tools, 5, on_text))
@@ -356,6 +355,7 @@ def ask_flint(
             artifacts=tools.artifacts,
             trace=tools.trace,
             suggestions=suggestions,
+            note=tools.scope.note(),
             model=model,
             duration_ms=int((time.perf_counter() - t0) * 1000),
         )
