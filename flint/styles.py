@@ -200,9 +200,12 @@ _CSS = """
   .stApp .flint-hello { font-size: clamp(2rem, 6vw, 3.6rem); font-weight: 500; line-height: 1.06; letter-spacing: -0.035em; margin: 0 0 0.8rem; padding: 0; text-wrap: balance; color: var(--text); }
   .flint-hello em { font-style: normal; background: linear-gradient(95deg, var(--sky), var(--pink)); -webkit-background-clip: text; background-clip: text; color: transparent; padding-right: 0.06em; }
   .stApp .flint-intro { font-size: 1.05rem; line-height: 1.5; color: var(--muted); max-width: 58ch; margin: 0 auto; text-wrap: balance; }
+  .stApp .flint-small { font-size: 0.88rem; line-height: 1.45; color: var(--muted); text-align: center; margin: 0; }
+  .flint-left { font-size: 0.92rem; line-height: 1.4; color: var(--muted); padding: 0.45rem 0.9rem 0; }
   .stApp .st-key-flint_asks button { min-height: 2.5rem; padding: 0.35rem 0.95rem; }
   .stApp .st-key-flint_asks button [data-testid="stIconMaterial"] { color: var(--sky); }
   .stApp button { max-width: 100%; }
+  .stApp button:disabled { opacity: 0.45; cursor: not-allowed; }
   .stApp :is(.st-key-flint_asks, .st-key-askf_next) button [data-testid="stMarkdownContainer"] { text-align: left; }
   .stApp :is(.st-key-flint_asks, .st-key-askf_next, .st-key-flint_ideas) button p { white-space: normal !important; text-align: left !important; line-height: 1.3; }
   .stApp .st-key-flint_month_head { margin-top: clamp(1.4rem, 5vh, 3rem); }
