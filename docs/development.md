@@ -6,7 +6,7 @@ The [quick start](../README.md#quick-start) covers the first run. This page cove
 
 ## Language models
 
-Flint works with any provider that offers an OpenAI-compatible API. It uses the first key it finds, in `.streamlit/secrets.toml` or in environment variables:
+Flint works with any provider that offers an OpenAI-compatible API. Put a key in `.streamlit/secrets.toml` or in an environment variable. With several keys, the providers are tried in this order:
 
 | Setting | Provider |
 | --- | --- |
@@ -15,7 +15,9 @@ Flint works with any provider that offers an OpenAI-compatible API. It uses the 
 | `OPENAI_API_KEY` | OpenAI |
 | `FLINT_API_KEY` | Any other. Set `FLINT_BASE_URL` and `FLINT_MODEL` as well |
 
-`FLINT_MODEL` also overrides the default model of the others. The Gemini models are tried in the order of `GEMINI_MODELS` in `flint/agent.py`. Flint is tested with Gemini.
+Without `FLINT_API_KEY`, `FLINT_BASE_URL` and `FLINT_MODEL` change the first provider you have a key for. The Gemini models are tried in the order of `GEMINI_MODELS` in `flint/agent.py`. Flint is tested with Gemini.
+
+**Add a second provider.** Then Flint keeps working when the first is down, over its limit or has rejected the key. A model that fails goes to the back of the queue for a while. Groq's free plan suits a backup but not much more: at the time of writing it allows [8,000 tokens a minute](https://console.groq.com/docs/rate-limits), and one question needs roughly 10,000 because it takes at least two requests of about 5,000. Questions go to whichever provider answers, so check the data terms of each.
 
 ## Limits on use
 
@@ -26,7 +28,7 @@ Everyone who can open the app uses your model key, so Flint limits questions in 
 | `FLINT_QUESTIONS_PER_VISITOR` | Questions from one browser | 50 |
 | `FLINT_QUESTIONS_PER_DAY` | Questions from everyone together | 500 |
 
-Set them in the same places as the key. `0` means no limit. Asking again after an error counts too, and deleting a chat gives nothing back. A visitor who clears their cookies starts again, so the limit for everyone is the one that protects your key. One question can need several calls to the model. A question can be up to 4,000 characters (`LONGEST` in `flint/chats.py`).
+Set them in the same places as the key. `0` means no limit. A question doesn't count if no model could be reached. Otherwise asking again counts too, and deleting a chat gives nothing back. A visitor who clears their cookies starts again, so the limit for everyone is the one that protects your key. One question can need several calls to the model. A question can be up to 4,000 characters (`LONGEST` in `flint/chats.py`).
 
 ## Tests
 
@@ -52,6 +54,8 @@ Add numbers to run only some of them, such as `python scripts/check_answers.py 2
 | `app.py` | The pages: home, chat and dashboard |
 | `flint/agent.py` | The conversation with the language model, and the figure check |
 | `flint/tools.py` | The analyses the model can run |
+| `flint/guard.py` | Takes out private details, and checks replies for wrong directions and leaked instructions |
+| `flint/plain.py` | Answers without a model, when none can be reached |
 | `flint/metrics.py` | Every calculation |
 | `flint/scope.py` | Keeps answers on the chosen month and filters |
 | `flint/profile.py` | Reads and checks the product profile |
@@ -67,6 +71,23 @@ Add numbers to run only some of them, such as `python scripts/check_answers.py 2
 | `scripts/refresh_data.py` | Adds finished months to the database |
 | `scripts/check_answers.py` | Checks answers from the real model |
 | `tests/` | The tests |
+
+## When something goes wrong
+
+Visitors see a short message. The reason is in the terminal, or in the logs of your host.
+
+| What fails | What Flint does | What you can do |
+| --- | --- | --- |
+| A model is busy, slow, over its limit or stops part-way | Tries the next model, then the next provider | Add a [second provider](#language-models) |
+| A key is rejected | Uses the other providers for ten minutes, then tries it again | Replace the key |
+| No model can be reached | Works out the figures itself for questions it recognises, and says that no AI was used | Wait, or check the provider's status page |
+| A provider's safety filter blocks a question | Declines politely. It doesn't try another provider | |
+| `data/chats.db` is damaged | Renames it to `chats.db.damaged-…` and starts a new one | Delete the old file once you don't need it |
+| The disk is full or read-only | Keeps chats in a temporary file and says they will be lost | Free some space, then restart |
+| A saved chat can't be read | Opens the home page and says so | |
+| A chart can't be drawn | Shows a message in its place, with the rest of the page | |
+| `data/flint.db` or the product profile can't be read | Shows "Flint can't start right now" | Run `git checkout data/flint.db`, or fix the line named in the terminal, then reload |
+| The monthly refresh fails | Keeps last month's data. Nothing half-finished is saved | Open the failed run under **Actions** |
 
 ## Good to know
 

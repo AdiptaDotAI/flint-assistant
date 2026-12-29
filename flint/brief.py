@@ -70,9 +70,9 @@ def write_brief(month: str, config: Any = None) -> dict[str, str]:
 
         from flint.agent import _unsupported
 
-        client = openai.OpenAI(api_key=config.api_key, base_url=config.base_url, max_retries=1, timeout=30)
         prompt = PROMPT.format(kind=PROFILE.product["kind"], facts=json.dumps(facts, indent=1, ensure_ascii=False))
-        for model in config.models:
+        for who, model in [(c, m) for c in config.everyone for m in c.models]:
+            client = openai.OpenAI(api_key=who.api_key, base_url=who.base_url, max_retries=1, timeout=30)
             try:
                 reply = client.chat.completions.create(model=model, messages=[{"role": "user", "content": prompt}], temperature=0.2)
                 text = reply.choices[0].message.content or ""

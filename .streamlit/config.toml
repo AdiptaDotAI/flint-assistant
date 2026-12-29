@@ -11,3 +11,7 @@ primaryColor = "#2463DB"
 backgroundColor = "#FBF7F3"
 secondaryBackgroundColor = "#EFF3FA"
 textColor = "#0B1B38"
+
+# Visitors see a short message if something breaks. The details go to the terminal.
+[client]
+showErrorDetails = "none"

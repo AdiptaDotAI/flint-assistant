@@ -5,40 +5,56 @@ from __future__ import annotations
 import datetime as dt
 import html
 import json
+import logging
 import re
 import threading
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
 import streamlit as st
 
-from flint import charts, chats, stories, styles, visuals
-from flint.agent import resolve_llm_config, step_label
-from flint.metrics import (
-    APP_NAME,
-    DIMENSIONS,
-    FEATURE_NAMES,
-    MAIN_METRICS,
-    METRICS,
-    PROFILE,
-    ROOT,
-    SEGMENTS,
-    brief,
-    check,
-    dimension_values,
-    feature_use,
-    kpis,
-    latest_month,
-    measure,
-    months,
-    period_name,
-    retention_curves,
-    select,
-    upgrade_funnel,
-)
-from flint.scope import View
-from flint.suggest import suggestions
+logger = logging.getLogger("flint")
+
+try:
+    from flint import charts, chats, stories, styles, visuals
+    from flint.agent import resolve_llm_config, step_label
+    from flint.metrics import (
+        APP_NAME,
+        DIMENSIONS,
+        FEATURE_NAMES,
+        MAIN_METRICS,
+        METRICS,
+        PROFILE,
+        ROOT,
+        SEGMENTS,
+        brief,
+        check,
+        dimension_values,
+        feature_use,
+        kpis,
+        latest_month,
+        measure,
+        months,
+        period_name,
+        retention_curves,
+        select,
+        upgrade_funnel,
+    )
+    from flint.scope import View
+    from flint.suggest import suggestions
+
+    latest_month()  # Everything needs the data, so find out now whether it can be read.
+except Exception:
+    # The product profile or the data can't be used. The next visit tries again, so fixing the file is enough.
+    logger.exception("Flint can't start")
+    st.set_page_config(page_title="Flint", layout="centered")
+    st.title("Flint can't start right now")
+    st.markdown("Its data can't be read. Please come back later.\n\nIf you run this copy of Flint, the reason is in the terminal. "
+                "[How to fix it](https://github.com/AdiptaDotAI/flint-assistant/blob/main/docs/development.md#when-something-goes-wrong)")
+    st.button("Try again", type="primary")
+    st.stop()
 
 st.set_page_config(page_title=APP_NAME, page_icon=str(ROOT / "assets" / "logo.svg"), layout="wide", initial_sidebar_state="auto")
 st.html(styles.FLINT_CSS)
@@ -111,6 +127,9 @@ def _open_chat() -> chats.Chat | None:
         st.session_state.chat = job.chat
     elif getattr(st.session_state.get("chat"), "id", None) != chat_id:
         st.session_state.chat = chats.load(VISITOR, chat_id)
+        if st.session_state.chat is None:
+            st.query_params.clear()
+            st.toast("That chat can't be opened. It may have been deleted, or belong to another browser.", icon=":material/info:", duration="long")
     return st.session_state.chat
 
 
@@ -251,10 +270,12 @@ def _follow(job: chats.Job, idx: int) -> None:
             else:
                 shown = ""
                 reply.empty()
-                again = kind == "retry"
-                label = "Trying again…" if again else "Correcting the answer…"
+                label, *step = {
+                    "retry": ("Trying again…", "Switching to another AI model", "The last one couldn't answer"),
+                    "plain": ("Working out the figures…", "Working without AI", "No AI model could be reached"),
+                }.get(kind, ("Correcting the answer…", "Checking the answer", "It didn't match the data, so I'm writing it again"))
                 status.update(label=label, expanded=True)
-                _step(status, *(("Switching to another AI model", "The first one is busy") if again else ("Checking the answer", "A figure didn't match the data, so I'm writing it again")))
+                _step(status, *step)
                 pause(styles.STEP_S)
             seen += 1
         if finished:
@@ -278,6 +299,11 @@ def _plot(fig: Any, key: str, **config: Any) -> None:
     st.plotly_chart(charts.themed(fig, LIGHT), width="stretch", config={**CHART_CFG, **config}, theme=None, key=key)
 
 
+def _cant_draw() -> None:
+    logger.exception("A chart can't be drawn")
+    st.markdown('<div class="flint-cant">This chart can\'t be drawn right now.</div>', unsafe_allow_html=True)
+
+
 def _html(body: str) -> None:
     """For anything with a drawing in it: st.html would remove the drawing."""
     st.markdown(body, unsafe_allow_html=True)
@@ -299,19 +325,23 @@ def _extras(m: dict, idx: int, question: str, wait: float = 0) -> None:
                 st.markdown(f'<div class="askf-art-title">{html.escape(art.title)}</div>', unsafe_allow_html=True)
                 if poster:
                     st.button("Save as image", key=f"save_poster_{idx}_{j}", icon=":material/download:")  # page.js does this.
-            if art.visual:
-                _drawing(art.visual, "poster" if poster else "")
-            if art.chart is not None:
-                _plot(art.chart, f"askf_plot_{idx}_{j}")
-            if art.table is not None and not art.table.empty and TABLE.search(question):
-                st.dataframe(art.table, width="stretch", hide_index=True, key=f"askf_table_{idx}_{j}")
+            try:
+                if art.visual:
+                    _drawing(art.visual, "poster" if poster else "")
+                if art.chart is not None:
+                    _plot(art.chart, f"askf_plot_{idx}_{j}")
+                if art.table is not None and not art.table.empty and TABLE.search(question):
+                    st.dataframe(art.table, width="stretch", hide_index=True, key=f"askf_table_{idx}_{j}")
+            except Exception:  # The words of the answer still stand.
+                _cant_draw()
 
 
 def _render_answer(m: dict, idx: int, question: str) -> None:
     _bot_head()
     steps, trace = st.empty(), m.get("trace") or []
     if trace:
-        done = steps.status(f"Worked it out in {len(trace)} step{'s' if len(trace) != 1 else ''}, {(m.get('duration_ms') or 0) / 1000:.0f} s", state="complete")
+        took = (m.get("duration_ms") or 0) / 1000
+        done = steps.status(f"Worked it out in {len(trace)} step{'s' if len(trace) != 1 else ''}, {f'{took:.0f} s' if took >= 1 else 'under a second'}", state="complete")
         for step in trace:
             _step(done, step_label(step.tool, step.args), step.summary)
     st.empty().markdown(_chat_html(m["content"]), unsafe_allow_html=True)
@@ -327,6 +357,9 @@ def _next(chat: chats.Chat) -> None:
         st.button("Try again", key="askf_retry", icon=":material/refresh:", on_click=_retry, disabled=CANT_ASK)
         return
     with st.container(key="askf_next", horizontal=True, gap="small"):
+        if m.get("plain"):
+            st.button("Ask the AI again", key="askf_retry", icon=":material/refresh:", on_click=_retry, disabled=CANT_ASK)
+            return
         # Only offered for data answers, and once per finding.
         if m.get("trace") and chat.asked()[-1]["content"] != DIG_DEEPER:
             st.button("Dig deeper", key="askf_dig", icon=":material/zoom_in:", on_click=_ask, args=(DIG_DEEPER,), disabled=CANT_ASK, help="Split this finding in other ways, such as by country or age")
@@ -357,10 +390,18 @@ def _narrowed(view: View) -> bool:
 
 
 def _provider() -> str:
-    return "an outside AI service" if LLM_CONFIG.provider == "Custom" else f"{LLM_CONFIG.provider}, an outside AI service"
+    names = [c.provider for c in LLM_CONFIG.everyone if c.provider != "Custom"]
+    return f"{' or '.join(names)}, an outside AI service" if names else "an outside AI service"
 
 
 def _no_key() -> None:
+    secrets = ROOT / ".streamlit" / "secrets.toml"
+    if LLM_CONFIG is None and secrets.exists():
+        try:
+            tomllib.loads(secrets.read_text(encoding="utf-8"))
+        except ValueError:
+            st.info("`.streamlit/secrets.toml` has a mistake in it, so Flint can't read your key. Check that the key is between two quote marks, then restart the app.", icon=":material/key:")
+            return
     if LLM_CONFIG is None:
         st.info("Flint needs a language model key. Add `GEMINI_API_KEY` to `.streamlit/secrets.toml`, then restart the app.", icon=":material/key:")
 
@@ -476,6 +517,8 @@ def _question(chat: chats.Chat, index: int, m: dict, busy: bool) -> None:
                 st.form_submit_button("Send", key="resend_go", type="primary", on_click=_resend, args=(index,), disabled=CANT_ASK)
         return
     covers = f"<span>{html.escape(m['view'].name)}</span>" if _narrowed(m["view"]) else ""
+    if removed := m.get("removed"):
+        covers += f"<span>I took out {html.escape(' and '.join(removed))} before sending this</span>"
     with st.container(key=f"flint_asked_{index}", horizontal=True, horizontal_alignment="right", vertical_alignment="center", gap=None):
         if not busy:
             st.button("Edit message", key=f"edit_{index}", icon=":material/edit:", type="tertiary", on_click=_edit, args=(index,))
@@ -546,6 +589,8 @@ def _card(key: str, draw: Any, view: View) -> None:
             draw()
         except ValueError as exc:  # A filter that would mislead here. The message says why.
             st.markdown(f'<div class="flint-cant">{html.escape(str(exc))}.</div>', unsafe_allow_html=True)
+        except Exception:
+            _cant_draw()
 
 
 def _ask_link(question: str, key: str, view: View) -> None:
@@ -646,7 +691,7 @@ def _guide(_: Any) -> None:
 
 **What counts as standing out.** A change has to be clearly bigger than normal month-to-month movement. Quiet months have fewer cards.
 
-**Privacy.** Your questions go to the AI provider{f" ({LLM_CONFIG.provider})" if LLM_CONFIG else ""}, so don't enter anything confidential. Your chats are saved where Flint is running, and only this browser can open them. If Flint is hosted online, they can be lost when it restarts. Rename or delete one with the buttons beside its name.
+**Privacy.** Your questions go to the AI provider{f" ({' or '.join(c.provider for c in LLM_CONFIG.everyone)})" if LLM_CONFIG else ""}, so don't enter anything confidential. Email addresses, phone and card numbers and keys are taken out first, but other private details aren't. Your chats are saved where Flint is running, and only this browser can open them. If Flint is hosted online, they can be lost when it restarts. Rename or delete one with the buttons beside its name.
 """
         )
     with metrics:
@@ -740,6 +785,8 @@ def _sidebar() -> None:
             if len(past) > 8:
                 wanted = st.text_input("Search chats", key="find_chat", placeholder="Search chats", label_visibility="collapsed", icon=":material/search:").lower()
                 past = [p for p in past if wanted in p[1].lower()]
+            if not chats.saving():
+                st.markdown('<div class="flint-group">Chats can\'t be saved right now. These will be lost when Flint restarts.</div>', unsafe_allow_html=True)
             if not past:
                 st.markdown('<div class="flint-group">Your chats will be kept here.</div>', unsafe_allow_html=True)
             group = None
@@ -808,16 +855,31 @@ if PAGE == "home":
 
 _sidebar()
 _bar()
-offered = json.dumps(suggestions(_likely(View(latest_month())))).replace("<", "\\u003c")
+try:
+    offered = json.dumps(suggestions(_likely(View(latest_month())))).replace("<", "\\u003c")
+except Exception:  # Suggestions while typing are only a help.
+    logger.exception("Suggestions can't be worked out")
+    offered = "[]"
 st.html(f"<script>window.flintQuestions = {offered}; window.flintCharts = '{CHART_CODE}'; document.cookie = 'flint_visitor={VISITOR}; max-age=31536000; path=/; SameSite=Lax';</script>", unsafe_allow_javascript=True)
 st.html(f"<script>{(ROOT / 'flint' / 'page.js').read_text(encoding='utf-8')}</script>", unsafe_allow_javascript=True)
-if dialog := st.session_state.pop("dialog", None):
-    DIALOGS[dialog[0]](dialog[1])
-if PAGE != "chat":
-    _show_top(st.session_state.get("moves", 0))
-    if busy := chats.running(VISITOR):
-        _watch(busy)
-if PAGE == "chat":
-    _conversation(CHAT)
-else:
-    (_dashboard if PAGE == "dashboard" else _home)()
+
+
+def _page() -> None:
+    if dialog := st.session_state.pop("dialog", None):
+        DIALOGS[dialog[0]](dialog[1])
+    if PAGE != "chat":
+        _show_top(st.session_state.get("moves", 0))
+        if busy := chats.running(VISITOR):
+            _watch(busy)
+    if PAGE == "chat":
+        _conversation(CHAT)
+    else:
+        (_dashboard if PAGE == "dashboard" else _home)()
+
+
+try:
+    _page()
+except Exception:
+    logger.exception("A page can't be shown")
+    st.error("Something went wrong while showing this page. Reload the page, or go to the home page and try again.", icon=":material/error:")
+    st.button("Go to the home page", key="home_error", on_click=_go)
