@@ -32,6 +32,8 @@ def call(*calls):
 def chats_kept_apart(monkeypatch, tmp_path):
     """Tests must never touch the real saved chats."""
     monkeypatch.setattr("flint.chats.DB_PATH", tmp_path / "chats.db")
+    monkeypatch.setattr("flint.chats._spare", None)
+    monkeypatch.setattr("flint.agent._resting", {})
 
 
 @pytest.fixture

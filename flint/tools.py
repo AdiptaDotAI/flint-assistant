@@ -393,7 +393,7 @@ class FlintTools:
                 both = f"{period_name(before)} and {period_name(month)} together"
                 result[f"payment_completion_by_app_version_for_{name}"] = {"covers": both, **{f"version {r.version}": f"{r.value:.1%} of {int(r.size)}" for r in versions.itertuples()}}
                 if step == LAST_STEP:
-                    finding += ". By app version, payments completed: " + ", ".join(f"{r.version} {r.value:.1%}" for r in versions.itertuples())
+                    finding += ". Payments completed by app version: " + ", ".join(f"{r.value:.1%} on {r.version}" for r in versions.itertuples())
                 table = pd.DataFrame({"App version": versions["version"], "Payment completion rate": [show("completion", v) for v in versions["value"]], _capital(METRICS["completion"].of): versions["size"]})
                 self._record(f"Payments completed by app version, {both}", table, charts.bars("completion", [f"Version {v}" for v in versions["version"]], list(versions["value"])), inner)
                 if step == LAST_STEP and not clear:

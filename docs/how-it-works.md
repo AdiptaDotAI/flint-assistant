@@ -58,12 +58,28 @@ The dashboard uses the same calculations, so the two agree.
 
 **"Came from", not "because of".** The data shows where and when something changed, not why.
 
-**Several models in turn.** Free models are often overloaded. If one doesn't respond, Flint tries the next.
+**Several models in turn.** Free models are often overloaded. If one doesn't respond, Flint tries the next, then the next provider you have a key for. If none can be reached, it still works out the figures for questions it recognises, without an explanation.
+
+## Guardrails
+
+Rules written for a model can be talked around, so the ones that matter most are plain code.
+
+| Guardrail | How |
+| --- | --- |
+| No invented figures | Every figure in a reply is checked against the results before it is shown |
+| No reversed directions | "Rose from 5% to 4%" is sent back to be corrected |
+| No access beyond the analyses | The model can only call twelve read-only analyses. It can't run code or queries, open links or change anything |
+| Less private data sent | Email addresses, phone, card and ID numbers and keys are taken out before a question is saved or sent |
+| No unsafe content on the page | Replies are shown as text, so code, links and images in them do nothing |
+| Its instructions stay private | A reply that copies them is replaced |
+| Fair use | Limits on questions a day and on their length |
+| Stays on its subject | An instruction to the model, so it usually holds but isn't certain. The provider's own safety filters apply as well |
 
 ## Known limits
 
 - The figure check can miss a wrong small whole number, up to 10, or a wrong number that happens to match another figure in the results.
 - A model can describe a correct figure wrongly, or leave out something that matters.
 - Flint can only answer what its twelve analyses cover. It says so when a question goes beyond them.
+- Taking out private details relies on patterns. It misses names, addresses and anything written in an unusual way.
 - Replies usually take a few seconds, and longer when the model provider is busy.
 - One step is still written for the demo product: turning the raw tables into figures per person and month (`_periods` in `flint/metrics.py`).

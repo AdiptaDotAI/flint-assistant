@@ -126,7 +126,8 @@ Read more in [How Flint works](docs/how-it-works.md).
 
 ## Privacy
 
-- What you type, the conversation and the results of each analysis are sent to the language model provider you choose.
+- What you type, the conversation and the results of each analysis are sent to the language model provider you choose. With several keys, that can be any of them.
+- Email addresses, phone, card and ID numbers and keys are taken out first. Names and other private details aren't, so leave them out.
 - Chats are saved in a file on the computer that runs Flint. There are no accounts and no usage tracking of Flint's own.
 - Don't put real customer data into this demo.
 
